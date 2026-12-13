@@ -2850,6 +2850,13 @@ def ipo_init_db(con):
     con.execute("""CREATE TABLE IF NOT EXISTS ipo_stage3_meta (company_id BIGINT PRIMARY KEY, next_day BIGINT NOT NULL)""")
     con.execute("""CREATE TABLE IF NOT EXISTS ipo_dividends (company_id BIGINT, user_id BIGINT, day_end BIGINT,
         gross BIGINT NOT NULL, tax BIGINT NOT NULL, PRIMARY KEY(company_id,user_id,day_end))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_quotes (
+        company_id BIGINT PRIMARY KEY REFERENCES ipo_public(user_id), last_at BIGINT NOT NULL,
+        day_end BIGINT NOT NULL, open_cents BIGINT NOT NULL, profit NUMERIC NOT NULL,
+        assets NUMERIC NOT NULL, prestige BIGINT NOT NULL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_quote_history (
+        company_id BIGINT NOT NULL, quoted_at BIGINT NOT NULL, price_cents BIGINT NOT NULL,
+        PRIMARY KEY(company_id,quoted_at))""")
     for c in con.execute("SELECT * FROM ipo_public ORDER BY user_id").fetchall():
         ipo_stage3_seed(con,c,int(time.time()))
 
@@ -2995,7 +3002,7 @@ async def ipo_market(call: CallbackQuery):
         companies=con.execute("SELECT p.*,c.name FROM ipo_public p JOIN player_companies c USING(user_id) ORDER BY p.user_id LIMIT 30").fetchall()
     rows=[[InlineKeyboardButton(text=f"{c['name']} · ${c['price_cents']/100:.2f}",callback_data=f"ipo_view:{c['user_id']}")] for c in companies]
     rows.append([InlineKeyboardButton(text='⬅️ Биржа',callback_data='exchange')])
-    await call.message.edit_text('🏢 Компании игроков — первичное размещение' if companies else 'Публичных компаний пока нет.',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.message.edit_text('🏢 Компании игроков — фондовая биржа' if companies else 'Публичных компаний пока нет.',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
 
 
@@ -3003,13 +3010,13 @@ async def ipo_market(call: CallbackQuery):
 async def ipo_view(call: CallbackQuery):
     uid=int(call.data.split(':')[1])
     with connect() as con:
-        c=con.execute("SELECT p.*,c.name FROM ipo_public p JOIN player_companies c USING(user_id) WHERE p.user_id=%s",(uid,)).fetchone()
+        c=con.execute("SELECT p.*,c.name,q.open_cents FROM ipo_public p JOIN player_companies c USING(user_id) LEFT JOIN ipo_quotes q ON q.company_id=p.user_id WHERE p.user_id=%s",(uid,)).fetchone()
         h=con.execute("SELECT quantity FROM ipo_holdings WHERE company_id=%s AND user_id=%s",(uid,call.from_user.id)).fetchone()
     if not c: await call.answer('Компания не найдена'); return
     rows=[[InlineKeyboardButton(text=f'Купить {q} акций',callback_data=f'ipo_buy:{uid}:{q}')] for q in (1,10,100,1000,10000) if q<=c['available']]
     rows.extend([[InlineKeyboardButton(text='Продать / снять заявку',callback_data=f'ipo_offer:{uid}')],[InlineKeyboardButton(text='Заявки продавцов',callback_data=f'ipo_orders:{uid}')],[InlineKeyboardButton(text='Мои дивиденды',callback_data=f'ipo_div:{uid}')]])
     rows.append([InlineKeyboardButton(text='⬅️ Компании',callback_data='ipo_market')])
-    await call.message.edit_text(f"🏢 <b>{html.escape(c['name'])}</b>\nЦена: ${c['price_cents']/100:.2f}\nСвободно: {c['available']:,}\nВаши акции: {h['quantity'] if h else 0:,}\nБюджет: ${c['treasury']:,}\nВторичная торговля: заявки игроков.",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.message.edit_text(f"🏢 <b>{html.escape(c['name'])}</b>\nЦена: ${c['price_cents']/100:.2f}\nЗа сутки: {(c['price_cents']/ (c['open_cents'] or c['price_cents'])-1)*100:+.2f}%\nКапитализация: ${c['price_cents']*c['issued']/100:,.2f}\nСвободно: {c['available']:,}\nВаши акции: {h['quantity'] if h else 0:,}\nБюджет: ${c['treasury']:,}\nВторичная торговля: заявки игроков.",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
 
 
@@ -3100,6 +3107,49 @@ async def ipo_div(call: CallbackQuery):
     await call.message.edit_text('Дивиденды\n'+('\n'.join(lines) or 'Выплат пока нет'),reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Назад',callback_data=f'ipo_view:{cid}')]])); await call.answer()
 
 
+def ipo_clamp(x):
+    return max(-1.0, min(1.0, float(x)))
+
+
+def ipo_relative(current, previous):
+    return ipo_clamp((current-previous)/max(abs(previous),1))
+
+
+def ipo_quote_price(price, opening, factors):
+    score=sum(w*ipo_clamp(f) for w,f in zip((.35,.25,.15,.15,.10),factors))
+    low=max(1,(opening*85+99)//100); high=max(low,opening*115//100)
+    return min(high,max(low,round(price*(1+.03*score))))
+
+
+def ipo_update_quote(con,c,now):
+    cid=c['user_id']
+    rates=con.execute("SELECT COALESCE(SUM(hourly_revenue-hourly_expense),0) AS profit, COALESCE(SUM(purchase_cost),0) AS assets FROM company_branches WHERE user_id=%s",(cid,)).fetchone()
+    prestige=con.execute("SELECT prestige FROM player_companies WHERE user_id=%s",(cid,)).fetchone()['prestige']
+    profit,assets=rates['profit'],rates['assets']
+    con.execute("INSERT INTO ipo_quotes VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",(cid,now,dividend_boundary(now),c['price_cents'],profit,assets,prestige))
+    old=con.execute("SELECT * FROM ipo_quotes WHERE company_id=%s FOR UPDATE",(cid,)).fetchone()
+    if now-old['last_at']<3600: return
+    # Use completed trades, capped per buyer; outstanding sell orders provide supply.
+    start=max(old['last_at'],now-3600)
+    demand=con.execute("""SELECT COALESCE(SUM(LEAST(q,%s)),0) AS n FROM (
+        SELECT buyer,SUM(quantity) AS q FROM (
+        SELECT user_id AS buyer,quantity FROM ipo_primary_trades WHERE company_id=%s AND created_at>=%s AND created_at<%s AND user_id<>%s
+        UNION ALL SELECT buyer,quantity FROM ipo_secondary WHERE company_id=%s AND created_at>=%s AND created_at<%s AND buyer<>seller
+        ) t GROUP BY buyer) b""",(max(1,c['issued']//1000),cid,start,now,cid,cid,start,now)).fetchone()['n']
+    supply=con.execute("SELECT COALESCE(SUM(LEAST(quantity,%s)),0) AS n FROM ipo_orders WHERE company_id=%s",(max(1,c['issued']//1000),cid)).fetchone()['n']
+    pressure=ipo_clamp((demand-supply)/max(1,c['issued']//100))
+    # Existing world events are a market-wide sentiment proxy, not company cash flows.
+    events=con.execute("SELECT revenue_mult,expense_mult FROM corp_events WHERE starts_at<=%s AND ends_at>%s",(now,now)).fetchall()
+    sentiment=ipo_clamp(sum(float(e['revenue_mult'])-float(e['expense_mult']) for e in events))
+    opening=c['price_cents'] if now>=old['day_end'] else old['open_cents']
+    factors=(ipo_relative(profit,old['profit']),pressure,ipo_relative(assets,old['assets']),sentiment,ipo_relative(prestige,old['prestige']))
+    price=ipo_quote_price(c['price_cents'],opening,factors)
+    con.execute("UPDATE ipo_public SET price_cents=%s WHERE user_id=%s",(price,cid))
+    con.execute("UPDATE ipo_quotes SET last_at=%s,day_end=%s,open_cents=%s,profit=%s,assets=%s,prestige=%s WHERE company_id=%s",(now,dividend_boundary(now),opening,profit,assets,prestige,cid))
+    con.execute("INSERT INTO ipo_quote_history VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",(cid,now,price))
+    con.execute("DELETE FROM ipo_quote_history WHERE company_id=%s AND quoted_at<%s",(cid,now-30*86400))
+
+
 def exchange_tick_once():
     with connect() as con:
         exchange_settle_all(con, int(time.time()))
@@ -3107,7 +3157,9 @@ def exchange_tick_once():
             ipo_record(con, row["user_id"], int(time.time()))
             ipo_collect_public(con, row["user_id"], int(time.time()))
             c=ipo_public_row(con,row["user_id"])
-            if c: ipo_stage3_pay(con,c,int(time.time()))
+            if c:
+                ipo_stage3_pay(con,c,int(time.time()))
+                ipo_update_quote(con,c,int(time.time()))
 
 
 async def exchange_background_loop():
