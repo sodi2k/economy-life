@@ -1,6 +1,7 @@
 import os
 import time
 import logging
+import html
 from contextlib import closing
 from datetime import datetime, timezone
 
@@ -8,6 +9,8 @@ import psycopg
 from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException
 from aiogram import Bot, Dispatcher, Router, F
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart, Command
@@ -35,7 +38,11 @@ if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
 
 bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-dp = Dispatcher()
+class NameSetup(StatesGroup):
+    waiting_for_name = State()
+
+
+dp = Dispatcher(storage=MemoryStorage())
 router = Router()
 dp.include_router(router)
 app = FastAPI(title="Economy Life Telegram Bot")
@@ -60,6 +67,8 @@ def init_db():
             last_daily BIGINT NOT NULL DEFAULT 0,
             created_at BIGINT NOT NULL
         )""")
+        # Safe schema migration: adds a nullable game name to existing player records.
+        con.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS game_name TEXT")
         con.execute("""
         CREATE TABLE IF NOT EXISTS businesses (
             user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
@@ -87,7 +96,7 @@ def get_player(user):
 def update_player(user_id, **fields):
     if not fields:
         return
-    allowed = {"cash", "bank", "xp", "level", "last_work", "last_daily", "username", "first_name"}
+    allowed = {"cash", "bank", "xp", "level", "last_work", "last_daily", "username", "first_name", "game_name"}
     if not set(fields).issubset(allowed):
         raise ValueError("Invalid player field")
     keys = list(fields)
@@ -101,6 +110,7 @@ def keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"),
          InlineKeyboardButton(text="💼 Работа", callback_data="work")],
+        [InlineKeyboardButton(text="✏️ Изменить игровое имя", callback_data="rename")],
         [InlineKeyboardButton(text="🎁 Ежедневная награда", callback_data="daily")],
         [InlineKeyboardButton(text="🏦 Банк", callback_data="bank"),
          InlineKeyboardButton(text="🏢 Бизнес", callback_data="business")],
@@ -109,8 +119,9 @@ def keyboard():
 
 
 def profile_text(p):
+    display_name = html.escape(p.get("game_name") or p["first_name"] or "Игрок")
     return (
-        f"👤 <b>{p['first_name']}</b>\n\n"
+        f"👤 <b>{display_name}</b>\n\n"
         f"💵 Наличные: <b>${p['cash']:,}</b>\n"
         f"🏦 В банке: <b>${p['bank']:,}</b>\n"
         f"⭐ Уровень: <b>{p['level']}</b> (опыт: {p['xp']})\n"
@@ -119,14 +130,51 @@ def profile_text(p):
 
 
 @router.message(CommandStart())
-async def start(message: Message):
+async def start(message: Message, state):
     p = get_player(message.from_user)
+    if not p.get("game_name"):
+        await state.set_state(NameSetup.waiting_for_name)
+        await message.answer(
+            "🏙️ <b>Добро пожаловать в Economy Life!</b>\n\n"
+            "Сначала придумай игровое имя. Именно его будут видеть другие игроки и игра.\n"
+            "Отправь имя одним сообщением (от 2 до 24 символов)."
+        )
+        return
     await message.answer(
-        "🏙️ <b>Добро пожаловать в Economy Life!</b>\n"
+        f"🏙️ <b>С возвращением, {html.escape(p['game_name'])}!</b>\n"
         "Построй свою виртуальную финансовую империю.\n\n"
-        f"Твой стартовый капитал: <b>${p['cash']:,}</b>",
+        f"Твой капитал: <b>${p['cash']:,}</b>",
         reply_markup=keyboard()
     )
+
+
+@router.message(NameSetup.waiting_for_name)
+async def save_game_name(message: Message, state):
+    name = (message.text or "").strip()
+    if not 2 <= len(name) <= 24 or any(ord(ch) < 32 for ch in name):
+        await message.answer("Имя должно содержать от 2 до 24 символов. Попробуй ещё раз.")
+        return
+    update_player(message.from_user.id, game_name=name)
+    await state.clear()
+    p = get_player(message.from_user)
+    await message.answer(
+        f"✅ Твоё игровое имя: <b>{html.escape(name)}</b>\n\n"
+        f"Стартовый капитал: <b>${p['cash']:,}</b>",
+        reply_markup=keyboard()
+    )
+
+
+@router.callback_query(F.data == "rename")
+async def rename(call: CallbackQuery, state):
+    await state.set_state(NameSetup.waiting_for_name)
+    await call.message.answer("✏️ Отправь новое игровое имя (от 2 до 24 символов).")
+    await call.answer()
+
+
+@router.message(Command("cancel"), NameSetup.waiting_for_name)
+async def cancel_name_change(message: Message, state):
+    await state.clear()
+    await message.answer("Изменение имени отменено.", reply_markup=keyboard())
 
 
 @router.message(Command("menu"))
@@ -331,7 +379,7 @@ async def telegram_webhook(request: Request):
 @app.on_event("startup")
 async def startup():
     init_db()
-    log.info("Database initialized: PostgreSQL")
+    log.info("Database initialized: PostgreSQL (game names enabled)")
     if WEBHOOK_BASE_URL:
         webhook_url = f"{WEBHOOK_BASE_URL}/telegram/webhook"
         await bot.set_webhook(webhook_url, secret_token=WEBHOOK_SECRET or None, drop_pending_updates=True)
