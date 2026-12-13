@@ -590,6 +590,7 @@ def init_db():
         exchange_init_db(con)
         ipo_init_db(con)
         gov_init(con)
+        solvency_init(con)
 
         # Migrate existing kiosk owners into a retail company without deleting their legacy record.
         con.execute("""
@@ -2883,10 +2884,12 @@ def ipo_stage3_seed(con,c,now):
 
 def ipo_stage3_pay(con,c,now):
     cid=c['user_id']; ipo_stage3_seed(con,c,now)
+    if solvency_closed(con,cid): return
     day=con.execute("SELECT next_day FROM ipo_stage3_meta WHERE company_id=%s FOR UPDATE",(cid,)).fetchone()['next_day']
     while day<=now:
         d=con.execute("SELECT * FROM ipo_daily WHERE user_id=%s AND day_end=%s",(cid,day)).fetchone()
         pool=min(max(0,c['treasury']),max(0,int((d['revenue_seconds']-d['expense_seconds'])/3600))*30//100) if d and day-86400>=c['listed_at'] else 0
+        if loss_streak(con,cid,day)>=7 or c['treasury']<0: pool=0
         for h in con.execute("SELECT user_id,SUM(quantity) AS q FROM ipo_lots WHERE company_id=%s AND acquired_at<=%s AND quantity>0 GROUP BY user_id ORDER BY user_id",(cid,day-86400)).fetchall():
             gross=pool*int(h['q'])//c['issued']; tax=gross*5//100
             if gross:
@@ -2903,7 +2906,7 @@ def ipo_public_row(con, uid):
 
 def ipo_collect_public(con, uid, now):
     # Caller holds the company advisory lock.
-    if not ipo_public_row(con,uid): return
+    if not ipo_public_row(con,uid) or solvency_closed(con,uid): return
     r=e=0
     for b in con.execute("SELECT * FROM company_branches WHERE user_id=%s FOR UPDATE",(uid,)).fetchall():
         hours=max(0,now-b['last_collect'])//3600
@@ -3005,8 +3008,9 @@ async def ipo_launch(call: CallbackQuery):
 @router.callback_query(F.data == 'ipo_market')
 async def ipo_market(call: CallbackQuery):
     with connect() as con:
-        companies=con.execute("SELECT p.*,c.name FROM ipo_public p JOIN player_companies c USING(user_id) ORDER BY p.user_id LIMIT 30").fetchall()
+        companies=con.execute("SELECT p.*,c.name FROM ipo_public p JOIN player_companies c USING(user_id) WHERE NOT EXISTS (SELECT 1 FROM ipo_solvency z WHERE z.company_id=p.user_id AND z.status='bankrupt') ORDER BY p.user_id LIMIT 30").fetchall()
     rows=[[InlineKeyboardButton(text=f"{c['name']} · ${c['price_cents']/100:.2f}",callback_data=f"ipo_view:{c['user_id']}")] for c in companies]
+    rows.append([InlineKeyboardButton(text='Архив банкротств',callback_data='solv_archive')])
     rows.append([InlineKeyboardButton(text='⬅️ Биржа',callback_data='exchange')])
     await call.message.edit_text('🏢 Компании игроков — фондовая биржа' if companies else 'Публичных компаний пока нет.',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
@@ -3021,9 +3025,12 @@ async def ipo_view(call: CallbackQuery):
         spo=con.execute('SELECT * FROM ipo_spo WHERE company_id=%s AND remaining>0 ORDER BY id DESC LIMIT 1',(uid,)).fetchone()
         right=con.execute('SELECT * FROM ipo_spo_rights WHERE spo_id=%s AND user_id=%s',(spo['id'],call.from_user.id)).fetchone() if spo else None
     if not c: await call.answer('Компания не найдена'); return
+    with connect() as con:
+        if solvency_closed(con,uid): await call.answer('Компания ликвидирована',show_alert=True); return
     limit=c['available'] if not spo or time.time()>=spo['priority_until'] else (right['quota']-right['used'] if right else 0)
     rows=[[InlineKeyboardButton(text=f'Купить {q} акций',callback_data=f'ipo_buy:{uid}:{q}')] for q in (1,10,100,1000,10000) if q<=min(c['available'],limit)]
     rows.extend([[InlineKeyboardButton(text='Продать / снять заявку',callback_data=f'ipo_offer:{uid}')],[InlineKeyboardButton(text='Заявки продавцов',callback_data=f'ipo_orders:{uid}')],[InlineKeyboardButton(text='Мои дивиденды',callback_data=f'ipo_div:{uid}')]])
+    rows.append([InlineKeyboardButton(text='Финансовое состояние',callback_data=f'solv_view:{uid}')])
     rows.append([InlineKeyboardButton(text='🏛 Управление',callback_data=f'gov_view:{uid}')])
     rows.append([InlineKeyboardButton(text='⬅️ Компании',callback_data='ipo_market')])
     await call.message.edit_text(f"🏢 <b>{html.escape(c['name'])}</b>\nЦена: ${c['price_cents']/100:.2f}\nЗа сутки: {(c['price_cents']/ (c['open_cents'] or c['price_cents'])-1)*100:+.2f}%\nКапитализация: ${c['price_cents']*c['issued']/100:,.2f}\nСвободно: {c['available']:,}\nВаши акции: {h['quantity'] if h else 0:,}\nБюджет: ${c['treasury']:,}\nВторичная торговля: заявки игроков.\n"+(f"SPO: цена ${spo['price_cents']/100:.2f}, остаток {spo['remaining']:,}, доступно вам {limit:,}" if spo else ""),reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
@@ -3037,7 +3044,7 @@ async def ipo_buy(call: CallbackQuery):
     with connect() as con:
         con.execute("SELECT pg_advisory_xact_lock(%s)",(cid,))
         c=con.execute("SELECT * FROM ipo_public WHERE user_id=%s FOR UPDATE",(cid,)).fetchone()
-        if not c or c['available']<qty: await call.answer('Недостаточно акций',show_alert=True); return
+        if not c or solvency_closed(con,cid) or c['available']<qty: await call.answer('Недостаточно акций',show_alert=True); return
         ipo_record(con,cid,int(time.time())); ipo_collect_public(con,cid,int(time.time())); ipo_stage3_pay(con,ipo_public_row(con,cid),int(time.time()))
         now=int(time.time())
         spo=con.execute('SELECT * FROM ipo_spo WHERE company_id=%s AND remaining>0 ORDER BY id DESC LIMIT 1 FOR UPDATE',(cid,)).fetchone()
@@ -3077,6 +3084,7 @@ async def ipo_set(call: CallbackQuery):
     with connect() as con:
         con.execute("SELECT pg_advisory_xact_lock(%s)",(cid,))
         h=con.execute("SELECT quantity FROM ipo_holdings WHERE company_id=%s AND user_id=%s",(cid,uid)).fetchone()
+        if solvency_closed(con,cid): await call.answer("Компания ликвидирована"); return
         if q and (not h or h['quantity']<q): await call.answer('Недостаточно акций'); return
         con.execute("DELETE FROM ipo_orders WHERE company_id=%s AND user_id=%s",(cid,uid))
         if q: con.execute("INSERT INTO ipo_orders VALUES(%s,%s,%s,%s)",(cid,uid,q,int(time.time())))
@@ -3098,7 +3106,7 @@ async def ipo_take(call: CallbackQuery):
     with connect() as con:
         con.execute("SELECT pg_advisory_xact_lock(%s)",(cid,)); c=ipo_public_row(con,cid)
         o=con.execute("SELECT * FROM ipo_orders WHERE company_id=%s AND user_id=%s",(cid,seller)).fetchone()
-        if not c or not o or o['quantity']!=q or c['price_cents']!=price: await call.answer('Заявка изменилась',show_alert=True); return
+        if not c or solvency_closed(con,cid) or not o or o['quantity']!=q or c['price_cents']!=price: await call.answer('Заявка изменилась',show_alert=True); return
         ipo_record(con,cid,now); ipo_collect_public(con,cid,now); ipo_stage3_pay(con,ipo_public_row(con,cid),now)
         players=con.execute("SELECT user_id,cash FROM players WHERE user_id IN (%s,%s) ORDER BY user_id FOR UPDATE",(uid,seller)).fetchall(); balances={p['user_id']:p['cash'] for p in players}
         amount=(price*q+99)//100; fee=(amount+99)//100
@@ -3177,7 +3185,9 @@ def exchange_tick_once():
             ipo_record(con, row["user_id"], int(time.time()))
             ipo_collect_public(con, row["user_id"], int(time.time()))
             c=ipo_public_row(con,row["user_id"])
-            if c:
+            if c and not solvency_closed(con,c['user_id']):
+                solvency_tick(con,c,int(time.time()))
+                if solvency_closed(con,c['user_id']): continue
                 ipo_stage3_pay(con,c,int(time.time()))
                 ipo_update_quote(con,c,int(time.time()))
                 for proposal in con.execute("SELECT * FROM ipo_proposals WHERE company_id=%s AND status='open'",(c['user_id'],)).fetchall(): gov_finish(con,proposal,int(time.time()))
@@ -3198,7 +3208,7 @@ def gov_init(con):
 def spo_execute(con,p,now):
     cid=p['company_id']; c=ipo_public_row(con,cid)
     last=con.execute('SELECT * FROM ipo_spo WHERE company_id=%s ORDER BY id DESC LIMIT 1',(cid,)).fetchone()
-    if not c or now-c['listed_at']<14*86400 or (last and (last['remaining'] or now-last['opened']<14*86400)) or c['available']:
+    if not c or solvency_closed(con,cid) or now-c['listed_at']<14*86400 or (last and (last['remaining'] or now-last['opened']<14*86400)) or c['available']:
         return False
     q=c['issued']//5
     if q<=0: return False
@@ -3260,7 +3270,7 @@ async def gov_new(call: CallbackQuery):
     if k not in GOV_KINDS: await call.answer('Нет решения'); return
     with connect() as con:
         con.execute('SELECT pg_advisory_xact_lock(%s)',(cid,)); c=ipo_public_row(con,cid)
-        if not c or gov_weight(con,cid,uid)*100<c['issued']*(10 if k=='meeting' else 5): await call.answer('Недостаточно акций'); return
+        if not c or solvency_closed(con,cid) or gov_weight(con,cid,uid)*100<c['issued']*(10 if k=='meeting' else 5): await call.answer('Недостаточно акций'); return
         for p in con.execute("SELECT * FROM ipo_proposals WHERE company_id=%s AND status='open'",(cid,)).fetchall(): gov_finish(con,p,now)
         if con.execute("SELECT id FROM ipo_proposals WHERE company_id=%s AND status='open'",(cid,)).fetchone(): await call.answer('Уже есть открытое голосование'); return
         if k=='spo':
@@ -3298,6 +3308,96 @@ async def gov_vote(call: CallbackQuery):
         if not r: await call.answer('Нет права голоса или голос уже учтён'); return
         gov_finish(con,p,now)
     await call.answer('Голос учтён'); await call.message.edit_text('Голос учтён.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Результаты',callback_data=f'gov_poll:{pid}')]]))
+
+
+def solvency_init(con):
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_solvency (company_id BIGINT PRIMARY KEY REFERENCES ipo_public(user_id), status TEXT NOT NULL, since BIGINT, closed_at BIGINT, assets BIGINT DEFAULT 0, debt BIGINT DEFAULT 0, distributed BIGINT DEFAULT 0)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_rescue (id BIGSERIAL PRIMARY KEY, company_id BIGINT, user_id BIGINT, amount BIGINT, created_at BIGINT)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_liquidation_payments (company_id BIGINT, user_id BIGINT, amount BIGINT, PRIMARY KEY(company_id,user_id))""")
+
+
+def solvency_closed(con,cid):
+    r=con.execute("SELECT status FROM ipo_solvency WHERE company_id=%s",(cid,)).fetchone()
+    return bool(r and r['status']=='bankrupt')
+
+
+def loss_streak(con,cid,day):
+    rows=con.execute("SELECT * FROM ipo_daily WHERE user_id=%s AND day_end<=%s ORDER BY day_end DESC LIMIT 7",(cid,day)).fetchall()
+    n=0
+    for r in rows:
+        if r['day_end']!=day-n*86400 or r['observed_seconds']!=86400 or r['revenue_seconds']>=r['expense_seconds']: break
+        n+=1
+    return n
+
+
+def solvency_tick(con,c,now):
+    cid=c['user_id']
+    if solvency_closed(con,cid): return
+    old=con.execute("SELECT * FROM ipo_solvency WHERE company_id=%s FOR UPDATE",(cid,)).fetchone()
+    streak=loss_streak(con,cid,dividend_boundary(now)-86400)
+    status='crisis' if streak>=7 else 'unstable' if streak>=3 else 'stable'
+    since=None
+    if c['treasury']<0:
+        status='prebankrupt'; since=old['since'] if old and old['status']=='prebankrupt' else now
+        if now-since>=72*3600:
+            assets=int(con.execute("SELECT COALESCE(SUM(purchase_cost),0) AS n FROM company_branches WHERE user_id=%s",(cid,)).fetchone()['n'])
+            debt=-c['treasury']; pool=max(0,assets-debt); paid=0
+            for h in con.execute("SELECT * FROM ipo_holdings WHERE company_id=%s AND quantity>0 ORDER BY user_id",(cid,)).fetchall():
+                amount=pool*h['quantity']//c['issued']; paid+=amount
+                con.execute("INSERT INTO ipo_liquidation_payments VALUES(%s,%s,%s)",(cid,h['user_id'],amount))
+                con.execute("UPDATE players SET bank=bank+%s WHERE user_id=%s",(amount,h['user_id']))
+            con.execute("DELETE FROM company_branches WHERE user_id=%s",(cid,))
+            con.execute("DELETE FROM ipo_orders WHERE company_id=%s",(cid,))
+            con.execute("UPDATE ipo_holdings SET quantity=0 WHERE company_id=%s",(cid,))
+            con.execute("UPDATE ipo_lots SET quantity=0,cost=0 WHERE company_id=%s",(cid,))
+            con.execute("UPDATE ipo_public SET available=0,treasury=0 WHERE user_id=%s",(cid,))
+            con.execute("UPDATE ipo_management SET director=NULL WHERE company_id=%s",(cid,))
+            con.execute("UPDATE ipo_proposals SET status='cancelled' WHERE company_id=%s AND status='open'",(cid,))
+            con.execute("UPDATE ipo_spo SET remaining=0 WHERE company_id=%s",(cid,))
+            con.execute("UPDATE ipo_solvency SET status='bankrupt',closed_at=%s,assets=%s,debt=%s,distributed=%s WHERE company_id=%s",(now,assets,debt,paid,cid))
+            return
+    con.execute("INSERT INTO ipo_solvency(company_id,status,since) VALUES(%s,%s,%s) ON CONFLICT(company_id) DO UPDATE SET status=EXCLUDED.status,since=EXCLUDED.since",(cid,status,since))
+
+
+@router.callback_query(F.data.startswith('solv_view:'))
+async def solv_view(call: CallbackQuery):
+    cid=int(call.data.split(':')[1]); uid=call.from_user.id
+    with connect() as con:
+        c=ipo_public_row(con,cid)
+        z=con.execute("SELECT * FROM ipo_solvency WHERE company_id=%s",(cid,)).fetchone()
+        h=gov_weight(con,cid,uid)
+    if not c: await call.answer('Нет компании'); return
+    status=z['status'] if z else 'stable'
+    names={'stable':'Стабильное','unstable':'Нестабильное','crisis':'Кризисное','prebankrupt':'Предбанкротное','bankrupt':'Банкротство'}
+    rows=[]
+    if h and status!='bankrupt':
+        rows += [[InlineKeyboardButton(text=f'Внести ${n:,}',callback_data=f'solv_fund:{cid}:{n}')] for n in (10000,100000,1000000)]
+    rows.append([InlineKeyboardButton(text='Назад',callback_data='ipo_market')])
+    remaining=f"\nОсталось часов: {max(0,(z['since']+72*3600-int(time.time()))/3600):.1f}" if status=='prebankrupt' else ''
+    await call.message.edit_text(f"Финансовое состояние: {names[status]}\nБюджет: ${c['treasury']:,}"+remaining,reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)); await call.answer()
+
+
+@router.callback_query(F.data.startswith('solv_fund:'))
+async def solv_fund(call: CallbackQuery):
+    _,cid,n=call.data.split(':'); cid,n=int(cid),int(n); uid=call.from_user.id
+    if n not in (10000,100000,1000000): await call.answer('Ошибка'); return
+    with connect() as con:
+        con.execute('SELECT pg_advisory_xact_lock(%s)',(cid,))
+        c=ipo_public_row(con,cid)
+        if not c or solvency_closed(con,cid) or not gov_weight(con,cid,uid): await call.answer('Недоступно'); return
+        if not con.execute('UPDATE players SET cash=cash-%s WHERE user_id=%s AND cash>=%s RETURNING user_id',(n,uid,n)).fetchone(): await call.answer('Недостаточно денег'); return
+        con.execute('UPDATE ipo_public SET treasury=treasury+%s WHERE user_id=%s',(n,cid))
+        con.execute('INSERT INTO ipo_rescue(company_id,user_id,amount,created_at) VALUES(%s,%s,%s,%s)',(cid,uid,n,int(time.time())))
+        solvency_tick(con,ipo_public_row(con,cid),int(time.time()))
+    await call.answer('Взнос внесён',show_alert=True)
+
+
+@router.callback_query(F.data=='solv_archive')
+async def solv_archive(call: CallbackQuery):
+    with connect() as con:
+        rows=con.execute("SELECT z.*,c.name FROM ipo_solvency z JOIN player_companies c ON c.user_id=z.company_id WHERE z.status='bankrupt' ORDER BY closed_at DESC LIMIT 15").fetchall()
+    lines=['Архив банкротств']+[f"{html.escape(r['name'])}: активы ${r['assets']:,}, долги ${r['debt']:,}, выплаты ${r['distributed']:,}" for r in rows]
+    await call.message.edit_text('\n'.join(lines),reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Назад',callback_data='ipo_market')]])); await call.answer()
 
 
 async def exchange_background_loop():
