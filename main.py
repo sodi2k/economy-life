@@ -2418,6 +2418,8 @@ def exchange_trade(user_id, corp_id, side, qty):
             (user_id, corp_id)).fetchone()
 
         price = float(corp["last_price"])
+        if side == "buy" and corp["shares_available"] < 1:
+            return False, "Все акции этой компании выкуплены. Купить их пока нельзя."
         if qty == "all":
             if side == "buy":
                 qty = exchange_max_affordable(player["cash"], price, corp["shares_available"])
@@ -2433,7 +2435,7 @@ def exchange_trade(user_id, corp_id, side, qty):
         if side == "buy":
             total = cost + fee
             if corp["shares_available"] < qty:
-                return False, "В свободном обращении недостаточно акций."
+                return False, f"В свободном обращении сейчас только {corp['shares_available']:,} акций."
             if player["cash"] < total:
                 return False, f"Недостаточно наличных. Нужно ${total:,}."
             con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s", (total, user_id))
@@ -2522,15 +2524,20 @@ def exchange_corp_view(con, user_id, corp_id):
             lines.append(f"{icon} {ev['title']}, ещё {hours_left} ч.")
     else:
         lines += ["", "Активных событий нет."]
+    if corp["shares_available"] < 1:
+        lines += ["", "🚫 <b>Все акции выкуплены.</b> Покупка недоступна, можно только продать свой пакет."]
     lines += ["", "Комиссия 1% при покупке и продаже."]
 
     buy_row = [InlineKeyboardButton(text=f"Купить {q}", callback_data=f"exch_buy:{corp_id}:{q}") for q in EXCHANGE_TRADE_SIZES]
     buy_row.append(InlineKeyboardButton(text="✏️ Своё", callback_data=f"exch_custom:buy:{corp_id}"))
     sell_row = [InlineKeyboardButton(text=f"Продать {q}", callback_data=f"exch_sell:{corp_id}:{q}") for q in EXCHANGE_TRADE_SIZES]
     sell_row.append(InlineKeyboardButton(text="✏️ Своё", callback_data=f"exch_custom:sell:{corp_id}"))
+    if corp["shares_available"] < 1:
+        kb_rows = [sell_row]
+    else:
+        kb_rows = [[InlineKeyboardButton(text="💰 Купить на все деньги", callback_data=f"exch_buy:{corp_id}:all")], buy_row, sell_row]
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💰 Купить на все деньги", callback_data=f"exch_buy:{corp_id}:all")],
-        buy_row, sell_row,
+        *kb_rows,
         [InlineKeyboardButton(text="⬅️ К котировкам", callback_data="exchange")],
     ])
     return "\n".join(lines), kb
