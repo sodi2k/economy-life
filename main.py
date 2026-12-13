@@ -2387,8 +2387,24 @@ def exchange_arrow(change):
     return "▲" if change >= 0 else "▼"
 
 
+class ExchangeAmountSetup(StatesGroup):
+    waiting_for_amount = State()
+
+
+def exchange_total_cost(qty, price):
+    cost = int(round(price * qty))
+    return cost + int(round(cost * EXCHANGE_FEE_RATE))
+
+
+def exchange_max_affordable(cash, price, available):
+    qty = min(int(available), int(cash / (price * (1 + EXCHANGE_FEE_RATE))) + 1)
+    while qty > 0 and exchange_total_cost(qty, price) > cash:
+        qty -= 1
+    return max(qty, 0)
+
+
 def exchange_trade(user_id, corp_id, side, qty):
-    if corp_id not in EXCHANGE_CORP_IDS or qty not in EXCHANGE_TRADE_SIZES:
+    if corp_id not in EXCHANGE_CORP_IDS or (qty != "all" and (not isinstance(qty, int) or qty < 1)):
         return False, "Неизвестная компания или объём."
     now = int(time.time())
     with connect() as con:
@@ -2402,6 +2418,15 @@ def exchange_trade(user_id, corp_id, side, qty):
             (user_id, corp_id)).fetchone()
 
         price = float(corp["last_price"])
+        if qty == "all":
+            if side == "buy":
+                qty = exchange_max_affordable(player["cash"], price, corp["shares_available"])
+                if qty < 1:
+                    return False, "Недостаточно наличных даже на одну акцию."
+            else:
+                qty = holding["shares"] if holding else 0
+                if qty < 1:
+                    return False, "У вас нет акций для продажи."
         cost = int(round(price * qty))
         fee = int(round(cost * EXCHANGE_FEE_RATE))
 
@@ -2500,8 +2525,11 @@ def exchange_corp_view(con, user_id, corp_id):
     lines += ["", "Комиссия 1% при покупке и продаже."]
 
     buy_row = [InlineKeyboardButton(text=f"Купить {q}", callback_data=f"exch_buy:{corp_id}:{q}") for q in EXCHANGE_TRADE_SIZES]
+    buy_row.append(InlineKeyboardButton(text="✏️ Своё", callback_data=f"exch_custom:buy:{corp_id}"))
     sell_row = [InlineKeyboardButton(text=f"Продать {q}", callback_data=f"exch_sell:{corp_id}:{q}") for q in EXCHANGE_TRADE_SIZES]
+    sell_row.append(InlineKeyboardButton(text="✏️ Своё", callback_data=f"exch_custom:sell:{corp_id}"))
     kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💰 Купить на все деньги", callback_data=f"exch_buy:{corp_id}:all")],
         buy_row, sell_row,
         [InlineKeyboardButton(text="⬅️ К котировкам", callback_data="exchange")],
     ])
@@ -2542,7 +2570,7 @@ async def exchange_corp(call: CallbackQuery):
 async def exchange_trade_handler(call: CallbackQuery, side: str):
     try:
         _, corp_id, qty_text = call.data.split(":")
-        qty = int(qty_text)
+        qty = "all" if qty_text == "all" else int(qty_text)
     except ValueError:
         await call.answer("Неверный запрос.", show_alert=True)
         return
@@ -2610,6 +2638,49 @@ async def exchange_history(call: CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К котировкам", callback_data="exchange")]])
     await exchange_safe_edit(call, "\n".join(lines), kb)
     await call.answer()
+
+
+@router.callback_query(F.data.startswith("exch_custom:"))
+async def exchange_custom_start(call: CallbackQuery, state):
+    try:
+        _, side, corp_id = call.data.split(":")
+    except ValueError:
+        await call.answer("Неверный запрос.", show_alert=True)
+        return
+    if side not in ("buy", "sell") or corp_id not in EXCHANGE_CORP_IDS:
+        await call.answer("Операция недоступна.", show_alert=True)
+        return
+    get_player(call.from_user)
+    await state.set_state(ExchangeAmountSetup.waiting_for_amount)
+    await state.update_data(exch_side=side, exch_corp=corp_id)
+    word = "купить" if side == "buy" else "продать"
+    await call.message.answer(f"Введи количество акций, которое хочешь {word}, целым числом, например: 250.\nОтмена: /cancel")
+    await call.answer()
+
+
+@router.message(Command("cancel"), ExchangeAmountSetup.waiting_for_amount)
+async def exchange_custom_cancel(message: Message, state):
+    await state.clear()
+    await message.answer("Ввод количества отменён.")
+
+
+@router.message(ExchangeAmountSetup.waiting_for_amount)
+async def exchange_custom_amount(message: Message, state):
+    raw = (message.text or "").strip().replace(" ", "").replace(",", "")
+    if not raw.isdigit() or not (1 <= int(raw) <= 1_000_000_000):
+        await message.answer("Введи целое положительное количество акций или /cancel.")
+        return
+    data = await state.get_data()
+    side, corp_id = data.get("exch_side"), data.get("exch_corp")
+    await state.clear()
+    if side not in ("buy", "sell") or corp_id not in EXCHANGE_CORP_IDS:
+        await message.answer("Операция устарела. Откройте биржу заново.")
+        return
+    ok, result = exchange_trade(message.from_user.id, corp_id, side, int(raw))
+    with connect() as con:
+        view = exchange_corp_view(con, message.from_user.id, corp_id)
+    text, kb = view
+    await message.answer(("✅ " if ok else "⚠️ ") + result + "\n\n" + text, reply_markup=kb)
 
 
 @router.callback_query(F.data == "home")
