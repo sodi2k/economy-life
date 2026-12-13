@@ -1,54 +1,304 @@
+import os
+import time
 import logging
-from pathlib import Path
-from aiogram import Bot, Dispatcher
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
+
+from fastapi import FastAPI, Request, HTTPException
+from aiogram import Bot, Dispatcher, Router, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import BotCommand
-from aiogram.fsm.storage.memory import MemoryStorage
-from .config import load_config
-from .db import Database
-from .handlers.user import router as user_router
-from .handlers.admin import router as admin_router
+from aiogram.filters import CommandStart, Command
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, Update
+from aiogram.exceptions import TelegramBadRequest
 
-class DbMiddleware:
-    def __init__(self, database):
-        self.database = database
-    async def __call__(self, handler, event, data):
-        data["session"] = self.database.sessions
-        return await handler(event, data)
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("economy-life")
 
-class ConfigMiddleware:
-    def __init__(self, config):
-        self.config = config
-    async def __call__(self, handler, event, data):
-        data["config"] = self.config
-        return await handler(event, data)
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").strip().rstrip("/")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+DB_PATH = os.getenv("DB_PATH", "data/economy_life.db")
+START_BALANCE = 5000
+WORK_COOLDOWN = 5 * 60
+DAILY_COOLDOWN = 24 * 60 * 60
 
-async def main():
-    logging.basicConfig(level=logging.INFO)
-    config = load_config()
-    Path("data").mkdir(exist_ok=True)
-    database = Database(config.database_url)
-    await database.init()
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN is missing. Add it in Render Environment Variables.")
 
-    bot = Bot(config.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = Dispatcher(storage=MemoryStorage())
-    dp.update.middleware(DbMiddleware(database))
-    dp.update.middleware(ConfigMiddleware(config))
-    dp.include_router(user_router)
-    dp.include_router(admin_router)
+os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp = Dispatcher()
+router = Router()
+dp.include_router(router)
+app = FastAPI(title="Economy Life Telegram Bot")
 
-    await bot.set_my_commands([
-        BotCommand(command="start", description="Начать игру"),
-        BotCommand(command="menu", description="Открыть главное меню"),
-        BotCommand(command="admin", description="Панель администратора"),
+def connect():
+    con = sqlite3.connect(DB_PATH, timeout=20)
+    con.row_factory = sqlite3.Row
+    return con
+
+def init_db():
+    with closing(connect()) as con:
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS players (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            cash INTEGER NOT NULL DEFAULT 5000,
+            bank INTEGER NOT NULL DEFAULT 0,
+            xp INTEGER NOT NULL DEFAULT 0,
+            level INTEGER NOT NULL DEFAULT 1,
+            last_work INTEGER NOT NULL DEFAULT 0,
+            last_daily INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        )""")
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS businesses (
+            user_id INTEGER NOT NULL,
+            business_id TEXT NOT NULL,
+            bought_at INTEGER NOT NULL,
+            last_collect INTEGER NOT NULL,
+            PRIMARY KEY (user_id, business_id)
+        )""")
+        con.commit()
+
+def get_player(user):
+    with closing(connect()) as con:
+        row = con.execute("SELECT * FROM players WHERE user_id=?", (user.id,)).fetchone()
+        if row is None:
+            now = int(time.time())
+            con.execute(
+                "INSERT INTO players(user_id, username, first_name, created_at) VALUES(?,?,?,?)",
+                (user.id, user.username or "", user.first_name or "Игрок", now)
+            )
+            con.commit()
+            row = con.execute("SELECT * FROM players WHERE user_id=?", (user.id,)).fetchone()
+        return dict(row)
+
+def update_player(user_id, **fields):
+    if not fields:
+        return
+    allowed = {"cash", "bank", "xp", "level", "last_work", "last_daily", "username", "first_name"}
+    if not set(fields).issubset(allowed):
+        raise ValueError("Invalid player field")
+    keys = list(fields)
+    sql = ", ".join(f"{key}=?" for key in keys)
+    with closing(connect()) as con:
+        con.execute(f"UPDATE players SET {sql} WHERE user_id=?", [fields[k] for k in keys] + [user_id])
+        con.commit()
+
+def keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"),
+         InlineKeyboardButton(text="💼 Работа", callback_data="work")],
+        [InlineKeyboardButton(text="🎁 Ежедневная награда", callback_data="daily")],
+        [InlineKeyboardButton(text="🏦 Банк", callback_data="bank"),
+         InlineKeyboardButton(text="🏢 Бизнес", callback_data="business")],
+        [InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")]
     ])
-    try:
-        await dp.start_polling(bot)
-    finally:
-        await bot.session.close()
-        await database.close()
 
-if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())
+def profile_text(p):
+    return (
+        f"👤 <b>{p['first_name']}</b>\n\n"
+        f"💵 Наличные: <b>${p['cash']:,}</b>\n"
+        f"🏦 В банке: <b>${p['bank']:,}</b>\n"
+        f"⭐ Уровень: <b>{p['level']}</b> (опыт: {p['xp']})\n"
+        f"💰 Общий капитал: <b>${p['cash'] + p['bank']:,}</b>"
+    )
+
+@router.message(CommandStart())
+async def start(message: Message):
+    p = get_player(message.from_user)
+    await message.answer(
+        "🏙️ <b>Добро пожаловать в Economy Life!</b>\n"
+        "Построй свою виртуальную финансовую империю.\n\n"
+        f"Твой стартовый капитал: <b>${p['cash']:,}</b>",
+        reply_markup=keyboard()
+    )
+
+@router.message(Command("menu"))
+async def menu(message: Message):
+    get_player(message.from_user)
+    await message.answer("🏙️ <b>Главное меню Economy Life</b>", reply_markup=keyboard())
+
+@router.callback_query(F.data == "profile")
+async def profile(call: CallbackQuery):
+    p = get_player(call.from_user)
+    await call.message.edit_text(profile_text(p), reply_markup=keyboard())
+    await call.answer()
+
+@router.callback_query(F.data == "work")
+async def work(call: CallbackQuery):
+    p = get_player(call.from_user)
+    now = int(time.time())
+    wait = WORK_COOLDOWN - (now - p["last_work"])
+    if wait > 0:
+        await call.answer(f"Подожди ещё {wait // 60} мин. {wait % 60} сек.", show_alert=True)
+        return
+    reward = 350
+    xp = p["xp"] + 25
+    level = max(1, xp // 250 + 1)
+    update_player(call.from_user.id, cash=p["cash"] + reward, xp=xp, level=level, last_work=now)
+    p = get_player(call.from_user)
+    await call.message.edit_text(
+        f"💼 <b>Рабочая смена завершена!</b>\nТы заработал <b>${reward}</b> и получил 25 XP.\n\n{profile_text(p)}",
+        reply_markup=keyboard()
+    )
+    await call.answer("Деньги зачислены!")
+
+@router.callback_query(F.data == "daily")
+async def daily(call: CallbackQuery):
+    p = get_player(call.from_user)
+    now = int(time.time())
+    wait = DAILY_COOLDOWN - (now - p["last_daily"])
+    if wait > 0:
+        await call.answer(f"Награда уже получена. Осталось {wait // 3600} ч. {(wait % 3600) // 60} мин.", show_alert=True)
+        return
+    reward = 750
+    update_player(call.from_user.id, cash=p["cash"] + reward, last_daily=now)
+    p = get_player(call.from_user)
+    await call.message.edit_text(f"🎁 Ежедневная награда: <b>+${reward}</b>\n\n{profile_text(p)}", reply_markup=keyboard())
+    await call.answer("Награда получена!")
+
+@router.callback_query(F.data == "bank")
+async def bank(call: CallbackQuery):
+    p = get_player(call.from_user)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Положить $500", callback_data="deposit"),
+         InlineKeyboardButton(text="➖ Снять $500", callback_data="withdraw")],
+        [InlineKeyboardButton(text="⬅️ В меню", callback_data="home")]
+    ])
+    await call.message.edit_text(
+        f"🏦 <b>Банк</b>\nНаличные: ${p['cash']:,}\nНа счёте: ${p['bank']:,}\n\nОперации по $500.",
+        reply_markup=kb
+    )
+    await call.answer()
+
+@router.callback_query(F.data == "deposit")
+async def deposit(call: CallbackQuery):
+    p = get_player(call.from_user)
+    if p["cash"] < 500:
+        await call.answer("Недостаточно наличных.", show_alert=True)
+        return
+    update_player(call.from_user.id, cash=p["cash"] - 500, bank=p["bank"] + 500)
+    await call.message.edit_text(profile_text(get_player(call.from_user)), reply_markup=keyboard())
+    await call.answer("$500 внесено в банк.")
+
+@router.callback_query(F.data == "withdraw")
+async def withdraw(call: CallbackQuery):
+    p = get_player(call.from_user)
+    if p["bank"] < 500:
+        await call.answer("На банковском счёте недостаточно средств.", show_alert=True)
+        return
+    update_player(call.from_user.id, cash=p["cash"] + 500, bank=p["bank"] - 500)
+    await call.message.edit_text(profile_text(get_player(call.from_user)), reply_markup=keyboard())
+    await call.answer("$500 снято.")
+
+@router.callback_query(F.data == "business")
+async def business(call: CallbackQuery):
+    p = get_player(call.from_user)
+    with closing(connect()) as con:
+        owned = con.execute("SELECT COUNT(*) AS n FROM businesses WHERE user_id=?", (call.from_user.id,)).fetchone()["n"]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🏪 Купить киоск — $3 000", callback_data="buy_kiosk")],
+        [InlineKeyboardButton(text="💸 Забрать доход", callback_data="collect")],
+        [InlineKeyboardButton(text="⬅️ В меню", callback_data="home")]
+    ])
+    await call.message.edit_text(
+        f"🏢 <b>Бизнес</b>\nКиоск стоит $3 000 и приносит $100 в час (максимум за 24 часа).\n"
+        f"Твоих предприятий: {owned}\nНаличные: ${p['cash']:,}",
+        reply_markup=kb
+    )
+    await call.answer()
+
+@router.callback_query(F.data == "buy_kiosk")
+async def buy_kiosk(call: CallbackQuery):
+    p = get_player(call.from_user)
+    if p["cash"] < 3000:
+        await call.answer("Нужно $3 000 наличными.", show_alert=True)
+        return
+    with closing(connect()) as con:
+        exists = con.execute("SELECT 1 FROM businesses WHERE user_id=? AND business_id='kiosk'", (call.from_user.id,)).fetchone()
+        if exists:
+            await call.answer("У тебя уже есть киоск.", show_alert=True)
+            return
+        now = int(time.time())
+        con.execute("INSERT INTO businesses(user_id,business_id,bought_at,last_collect) VALUES(?,?,?,?)",
+                    (call.from_user.id, "kiosk", now, now))
+        con.execute("UPDATE players SET cash=cash-3000 WHERE user_id=?", (call.from_user.id,))
+        con.commit()
+    await call.message.edit_text("🏪 Ты купил киоск! Он приносит $100 в час.\n\n" + profile_text(get_player(call.from_user)), reply_markup=keyboard())
+    await call.answer("Покупка успешна!")
+
+@router.callback_query(F.data == "collect")
+async def collect(call: CallbackQuery):
+    now = int(time.time())
+    with closing(connect()) as con:
+        row = con.execute("SELECT * FROM businesses WHERE user_id=? AND business_id='kiosk'", (call.from_user.id,)).fetchone()
+        if not row:
+            await call.answer("Сначала купи киоск.", show_alert=True)
+            return
+        elapsed = min(now - row["last_collect"], 24 * 3600)
+        reward = (elapsed // 3600) * 100
+        if reward <= 0:
+            await call.answer("Доход пока не накопился. Загляни позже.", show_alert=True)
+            return
+        con.execute("UPDATE businesses SET last_collect=? WHERE user_id=? AND business_id='kiosk'", (now, call.from_user.id))
+        con.execute("UPDATE players SET cash=cash+? WHERE user_id=?", (reward, call.from_user.id))
+        con.commit()
+    await call.message.edit_text(f"💸 Ты забрал <b>${reward}</b> дохода!\n\n" + profile_text(get_player(call.from_user)), reply_markup=keyboard())
+    await call.answer("Доход получен!")
+
+@router.callback_query(F.data == "help")
+async def help_cb(call: CallbackQuery):
+    await call.message.edit_text(
+        "ℹ️ <b>Как играть</b>\n"
+        "• Работа приносит $350 раз в 5 минут.\n"
+        "• Ежедневная награда — $750 раз в 24 часа.\n"
+        "• Деньги можно хранить в банке.\n"
+        "• Киоск стоит $3 000 и приносит $100 в час.\n"
+        "• Это игровая валюта, она не имеет реальной денежной стоимости.",
+        reply_markup=keyboard()
+    )
+    await call.answer()
+
+@router.callback_query(F.data == "home")
+async def home(call: CallbackQuery):
+    await call.message.edit_text("🏙️ <b>Главное меню Economy Life</b>", reply_markup=keyboard())
+    await call.answer()
+
+@app.get("/")
+async def health():
+    return {"status": "ok", "service": "Economy Life"}
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(request: Request):
+    if WEBHOOK_SECRET:
+        supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if supplied != WEBHOOK_SECRET:
+            raise HTTPException(status_code=403, detail="Invalid webhook secret")
+    try:
+        payload = await request.json()
+        update = Update.model_validate(payload, context={"bot": bot})
+        await dp.feed_update(bot, update)
+    except Exception:
+        log.exception("Failed to process Telegram update")
+        raise HTTPException(status_code=400, detail="Invalid update")
+    return {"ok": True}
+
+@app.on_event("startup")
+async def startup():
+    init_db()
+    if WEBHOOK_BASE_URL:
+        webhook_url = f"{WEBHOOK_BASE_URL}/telegram/webhook"
+        await bot.set_webhook(webhook_url, secret_token=WEBHOOK_SECRET or None, drop_pending_updates=True)
+        log.info("Webhook configured: %s", webhook_url)
+    else:
+        log.warning("WEBHOOK_BASE_URL is not set yet; add it in Render after the first deploy.")
+
+@app.on_event("shutdown")
+async def shutdown():
+    await bot.delete_webhook()
+    await bot.session.close()
