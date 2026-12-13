@@ -82,9 +82,130 @@ ACHIEVEMENTS = [
     {"id":"daily_7","category":"🎁 Активность","title":"Постоянство","description":"Получить 7 ежедневных наград","metric":"daily_claims","target":7,"cash":1500,"xp":35},
     {"id":"daily_30","category":"🎁 Активность","title":"Всегда на связи","description":"Получить 30 ежедневных наград","metric":"daily_claims","target":30,"cash":5000,"xp":100},
     # Бизнес — 2
-    {"id":"kiosk_owner","category":"🏢 Бизнес","title":"Первое дело","description":"Купить свой первый киоск","metric":"kiosk_owned","target":1,"cash":1000,"xp":25},
+    {"id":"kiosk_owner","category":"🏢 Бизнес","title":"Первое дело","description":"Создать собственную компанию","metric":"company_owned","target":1,"cash":1000,"xp":25},
     {"id":"business_10k","category":"🏢 Бизнес","title":"Доходное предприятие","description":"Получить $10 000 дохода от бизнеса","metric":"business_income","target":10000,"cash":5000,"xp":100},
 ]
+
+
+# Business empire: one company per player, one specialization, many branches.
+INDUSTRIES = {
+    "food": {"title": "🍽 Общественное питание", "branches": [
+        ("coffee", "Кофейня", 10000, 250, 70, 250),
+        ("restaurant", "Ресторан", 50000, 1000, 350, 400),
+        ("foodcourt", "Ресторанный комплекс", 250000, 4500, 1800, 700),
+        ("foodchain", "Ресторанная сеть", 1000000, 15000, 7000, 1200),
+    ]},
+    "retail": {"title": "🛒 Торговля", "branches": [
+        ("kiosk", "Киоск", 8000, 180, 50, 250),
+        ("shop", "Магазин", 40000, 700, 250, 400),
+        ("supermarket", "Супермаркет", 200000, 3000, 1200, 700),
+        ("mall", "Торговый центр", 1000000, 12000, 5500, 1200),
+    ]},
+    "auto": {"title": "🚗 Автомобильный бизнес", "branches": [
+        ("carwash", "Автомойка", 12000, 220, 80, 250),
+        ("autoservice", "Автосервис", 55000, 1000, 400, 400),
+        ("dealership", "Автосалон", 300000, 5000, 2500, 700),
+        ("autocenter", "Автоцентр", 1200000, 18000, 9000, 1200),
+    ]},
+    "hotel": {"title": "🏨 Гостиничный бизнес", "branches": [
+        ("motel", "Мини-отель", 25000, 400, 180, 250),
+        ("hotel", "Гостиница", 120000, 1800, 850, 400),
+        ("resort", "Курортный комплекс", 600000, 8500, 4500, 700),
+        ("hotelchain", "Гостиничная сеть", 2000000, 30000, 17000, 1200),
+    ]},
+    "industry": {"title": "🏭 Производство", "branches": [
+        ("workshop", "Мастерская", 30000, 500, 250, 250),
+        ("factory", "Фабрика", 150000, 2500, 1300, 400),
+        ("plant", "Завод", 750000, 12000, 7000, 700),
+        ("industrial", "Промышленный комплекс", 3000000, 45000, 28000, 1200),
+    ]},
+    "build": {"title": "🏗 Строительство", "branches": [
+        ("crew", "Строительная бригада", 20000, 350, 150, 250),
+        ("contractor", "Подрядная компания", 100000, 1700, 850, 400),
+        ("developer", "Застройщик", 500000, 8000, 4000, 700),
+        ("buildgroup", "Строительная группа", 2000000, 30000, 18000, 1200),
+    ]},
+    "it": {"title": "💻 IT-индустрия", "branches": [
+        ("studio", "IT-студия", 15000, 300, 100, 250),
+        ("software", "IT-компания", 80000, 1500, 500, 400),
+        ("platform", "Технологическая платформа", 400000, 7000, 2500, 700),
+        ("techcorp", "Технологическая корпорация", 2000000, 25000, 9000, 1200),
+    ]},
+    "logistics": {"title": "🚚 Логистика", "branches": [
+        ("depot", "Курьерское депо", 15000, 280, 120, 250),
+        ("warehouse", "Складской комплекс", 75000, 1400, 600, 400),
+        ("logcenter", "Логистический центр", 350000, 6000, 2800, 700),
+        ("lognetwork", "Логистическая сеть", 1500000, 22000, 11000, 1200),
+    ]},
+}
+COMPANY_LEVELS = [
+    {"name": "Частное предприятие", "min": 0, "slots": 1},
+    {"name": "Компания", "min": 250, "slots": 3},
+    {"name": "Холдинг", "min": 1050, "slots": 8},
+    {"name": "Корпорация", "min": 4550, "slots": 20},
+]
+SPECIALIZATION_CHANGE_COSTS = [50000, 250000, 1250000, 5000000]
+
+def company_level(prestige):
+    level = 0
+    for i, item in enumerate(COMPANY_LEVELS):
+        if prestige >= item["min"]:
+            level = i
+    return level
+
+def get_company(user_id):
+    with connect() as con:
+        return con.execute("SELECT * FROM player_companies WHERE user_id=%s", (user_id,)).fetchone()
+
+def company_dashboard(user_id):
+    company = get_company(user_id)
+    if not company:
+        return None
+    level = company_level(company["prestige"])
+    with connect() as con:
+        branches = con.execute("SELECT * FROM company_branches WHERE user_id=%s ORDER BY id", (user_id,)).fetchall()
+    capital = company["total_invested"] + company["total_revenue"] - company["total_expenses"]
+    net_total = company["total_revenue"] - company["total_expenses"]
+    industry = INDUSTRIES.get(company["industry"], {}).get("title", "Неизвестная отрасль")
+    lines = [
+        f"🏢 <b>{html.escape(company['name'])}</b>",
+        f"{COMPANY_LEVELS[level]['name']} · {industry}",
+        "━━━━━━━━━━━━━━",
+        f"⭐ Престиж: <b>{company['prestige']:,}</b>",
+        f"🎖 Репутация: <b>{company['reputation']}/100</b>",
+        f"🏬 Филиалы: <b>{len(branches)}/{COMPANY_LEVELS[level]['slots']}</b>",
+        f"💎 Капитализация: <b>${max(0, capital):,}</b>",
+        f"📈 Чистый результат: <b>${net_total:,}</b>",
+        f"💵 Выручка за всё время: <b>${company['total_revenue']:,}</b>",
+        f"💸 Расходы за всё время: <b>${company['total_expenses']:,}</b>",
+        "━━━━━━━━━━━━━━",
+        "<b>Филиалы:</b>"
+    ]
+    if branches:
+        for b in branches:
+            net = b["hourly_revenue"] - b["hourly_expense"]
+            lines.append(f"• {html.escape(b['branch_name'])} — ${net:,}/час чистыми")
+    else:
+        lines.append("Пока нет филиалов.")
+    next_level = next((x for x in COMPANY_LEVELS if company["prestige"] < x["min"]), None)
+    if next_level:
+        lines.append(f"\n🎯 До уровня «{next_level['name']}»: {next_level['min'] - company['prestige']:,} престижа")
+    return "\n".join(lines), branches, company, level
+
+def company_keyboard(user_id):
+    company = get_company(user_id)
+    if not company:
+        rows = [[InlineKeyboardButton(text="🏭 Создать компанию", callback_data="biz_create")],
+                [InlineKeyboardButton(text="⬅️ В меню", callback_data="home")]]
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+    rows = [
+        [InlineKeyboardButton(text="🏬 Открыть филиал", callback_data="biz_branches")],
+        [InlineKeyboardButton(text="💸 Собрать прибыль", callback_data="biz_collect")],
+        [InlineKeyboardButton(text="✏️ Название компании", callback_data="biz_rename")],
+        [InlineKeyboardButton(text="🔄 Сменить специализацию", callback_data="biz_change")],
+        [InlineKeyboardButton(text="⬅️ В меню", callback_data="home")],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing. Add it in Render Environment Variables.")
@@ -98,6 +219,10 @@ if DATABASE_URL.startswith("postgres://"):
 bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 class NameSetup(StatesGroup):
     waiting_for_name = State()
+
+class CompanySetup(StatesGroup):
+    waiting_for_company_name = State()
+    waiting_for_new_company_name = State()
 
 
 dp = Dispatcher(storage=MemoryStorage())
@@ -155,6 +280,47 @@ def init_db():
             last_collect BIGINT NOT NULL,
             PRIMARY KEY (user_id, business_id)
         )""")
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS player_companies (
+            user_id BIGINT PRIMARY KEY REFERENCES players(user_id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            industry TEXT NOT NULL,
+            created_at BIGINT NOT NULL,
+            prestige BIGINT NOT NULL DEFAULT 0,
+            reputation INTEGER NOT NULL DEFAULT 100,
+            total_revenue BIGINT NOT NULL DEFAULT 0,
+            total_expenses BIGINT NOT NULL DEFAULT 0,
+            total_invested BIGINT NOT NULL DEFAULT 0,
+            specialization_changes INTEGER NOT NULL DEFAULT 0
+        )""")
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS company_branches (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES player_companies(user_id) ON DELETE CASCADE,
+            branch_type TEXT NOT NULL,
+            branch_name TEXT NOT NULL,
+            purchase_cost BIGINT NOT NULL,
+            hourly_revenue BIGINT NOT NULL,
+            hourly_expense BIGINT NOT NULL,
+            last_collect BIGINT NOT NULL,
+            created_at BIGINT NOT NULL
+        )""")
+        # Migrate existing kiosk owners into a retail company without deleting their legacy record.
+        con.execute("""
+            INSERT INTO player_companies(user_id,name,industry,created_at,prestige,total_invested)
+            SELECT b.user_id,'Моя компания','retail',b.bought_at,250,3000
+            FROM businesses b
+            WHERE b.business_id='kiosk'
+            ON CONFLICT(user_id) DO NOTHING
+        """)
+        con.execute("""
+            INSERT INTO company_branches(user_id,branch_type,branch_name,purchase_cost,hourly_revenue,hourly_expense,last_collect,created_at)
+            SELECT b.user_id,'kiosk','Киоск',3000,100,0,b.last_collect,b.bought_at
+            FROM businesses b
+            WHERE b.business_id='kiosk'
+              AND EXISTS (SELECT 1 FROM player_companies c WHERE c.user_id=b.user_id AND c.industry='retail')
+              AND NOT EXISTS (SELECT 1 FROM company_branches cb WHERE cb.user_id=b.user_id AND cb.branch_type='kiosk')
+        """)
 
 
 def get_player(user):
@@ -200,7 +366,8 @@ def achievement_metrics(user_id, player=None):
     p = player or get_player(type("UserRef", (), {"id": user_id})())
     with connect() as con:
         rows = con.execute("SELECT stat_key, stat_value FROM player_stats WHERE user_id=%s", (user_id,)).fetchall()
-        kiosk = con.execute("SELECT 1 FROM businesses WHERE user_id=%s AND business_id='kiosk'", (user_id,)).fetchone()
+        kiosk = con.execute("SELECT 1 FROM company_branches WHERE user_id=%s AND branch_type='kiosk' UNION SELECT 1 FROM businesses WHERE user_id=%s AND business_id='kiosk' LIMIT 1", (user_id, user_id)).fetchone()
+        company_exists = con.execute("SELECT 1 FROM player_companies WHERE user_id=%s", (user_id,)).fetchone()
     stats = {row["stat_key"]: row["stat_value"] for row in rows}
     return {
         "work_shifts": p.get("work_shifts", 0),
@@ -210,6 +377,7 @@ def achievement_metrics(user_id, player=None):
         "bank_deposited": stats.get("bank_deposited", 0),
         "daily_claims": stats.get("daily_claims", 0),
         "kiosk_owned": 1 if kiosk else 0,
+        "company_owned": 1 if company_exists else 0,
         "business_income": stats.get("business_income", 0),
     }
 
@@ -599,78 +767,267 @@ async def withdraw(call: CallbackQuery):
 
 @router.callback_query(F.data == "business")
 async def business(call: CallbackQuery):
-    p = get_player(call.from_user)
+    dashboard = company_dashboard(call.from_user.id)
+    if not dashboard:
+        await call.message.edit_text(
+            "🏢 <b>Предпринимательство Economy Life</b>\n\n"
+            "Создай собственную компанию, выбери отрасль и построй бизнес-империю.\n"
+            "У каждого игрока может быть только одна компания.",
+            reply_markup=company_keyboard(call.from_user.id)
+        )
+    else:
+        text, _, _, _ = dashboard
+        await call.message.edit_text(text, reply_markup=company_keyboard(call.from_user.id))
+    await call.answer()
+
+
+@router.callback_query(F.data == "biz_create")
+async def biz_create(call: CallbackQuery):
+    if get_company(call.from_user.id):
+        await call.answer("У тебя уже есть компания.", show_alert=True)
+        return
+    rows = [[InlineKeyboardButton(text=data["title"], callback_data=f"biz_ind:{key}")]
+            for key, data in INDUSTRIES.items()]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="business")])
+    await call.message.edit_text("🏭 <b>Выбери специализацию компании</b>\n\nПосле создания компания будет работать только в выбранной отрасли. Позже специализацию можно сменить за деньги.", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("biz_ind:"))
+async def biz_choose_industry(call: CallbackQuery, state):
+    industry = call.data.split(":", 1)[1]
+    if industry not in INDUSTRIES:
+        await call.answer("Отрасль не найдена.", show_alert=True)
+        return
+    if get_company(call.from_user.id):
+        await call.answer("Компания уже создана.", show_alert=True)
+        return
+    await state.update_data(company_industry=industry)
+    await state.set_state(CompanySetup.waiting_for_company_name)
+    await call.message.answer("✏️ Придумай название компании (от 3 до 32 символов).")
+    await call.answer()
+
+
+@router.message(CompanySetup.waiting_for_company_name)
+async def biz_save_company(message: Message, state):
+    name = (message.text or "").strip()
+    if not 3 <= len(name) <= 32 or any(ord(ch) < 32 for ch in name):
+        await message.answer("Название должно содержать от 3 до 32 символов. Попробуй ещё раз.")
+        return
+    data = await state.get_data()
+    industry = data.get("company_industry")
+    if industry not in INDUSTRIES:
+        await state.clear()
+        await message.answer("Выбор отрасли потерялся. Открой раздел бизнеса и попробуй снова.", reply_markup=keyboard())
+        return
+    now = int(time.time())
     with connect() as con:
-        owned = con.execute("SELECT COUNT(*) AS n FROM businesses WHERE user_id=%s", (call.from_user.id,)).fetchone()["n"]
+        con.execute("INSERT INTO player_companies(user_id,name,industry,created_at) VALUES(%s,%s,%s,%s) ON CONFLICT(user_id) DO NOTHING", (message.from_user.id, name, industry, now))
+    await state.clear()
+    dashboard = company_dashboard(message.from_user.id)
+    await message.answer("🎉 <b>Компания создана!</b>\nПервая ступень — частное предприятие. Теперь можно открыть первый филиал.\n\n" + dashboard[0], reply_markup=company_keyboard(message.from_user.id))
+
+
+@router.callback_query(F.data == "biz_branches")
+async def biz_branches(call: CallbackQuery):
+    company = get_company(call.from_user.id)
+    if not company:
+        await call.answer("Сначала создай компанию.", show_alert=True)
+        return
+    industry = INDUSTRIES[company["industry"]]
+    level = company_level(company["prestige"])
+    with connect() as con:
+        count = con.execute("SELECT COUNT(*) AS n FROM company_branches WHERE user_id=%s", (call.from_user.id,)).fetchone()["n"]
+    rows = []
+    for i, (code, title, cost, revenue, expense, prestige_gain) in enumerate(industry["branches"]):
+        required_level = i
+        if i > level:
+            label = f"🔒 {title} — уровень {COMPANY_LEVELS[i]['name']}"
+            callback = f"biz_locked:{i}"
+        elif count >= COMPANY_LEVELS[level]["slots"]:
+            label = f"⛔ {title} — лимит филиалов"
+            callback = "biz_slots"
+        else:
+            label = f"{title} — ${cost:,}"
+            callback = f"biz_buy:{code}"
+        rows.append([InlineKeyboardButton(text=label, callback_data=callback)])
+    rows.append([InlineKeyboardButton(text="⬅️ К компании", callback_data="business")])
+    await call.message.edit_text(
+        f"🏬 <b>Открытие филиала</b>\nОтрасль: {industry['title']}\nУровень: {COMPANY_LEVELS[level]['name']}\nФилиалов: {count}/{COMPANY_LEVELS[level]['slots']}\n\nДоход и расходы указаны за час. Выбери доступный филиал:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("biz_locked:"))
+async def biz_locked(call: CallbackQuery):
+    level = int(call.data.split(":", 1)[1])
+    await call.answer(f"Нужен уровень «{COMPANY_LEVELS[level]['name']}». Развивай компанию и набирай престиж.", show_alert=True)
+
+
+@router.callback_query(F.data == "biz_slots")
+async def biz_slots(call: CallbackQuery):
+    await call.answer("Лимит филиалов достигнут. Повышай уровень компании.", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("biz_buy:"))
+async def biz_buy(call: CallbackQuery):
+    code = call.data.split(":", 1)[1]
+    company = get_company(call.from_user.id)
+    if not company:
+        await call.answer("Сначала создай компанию.", show_alert=True)
+        return
+    item = next((x for x in INDUSTRIES[company["industry"]]["branches"] if x[0] == code), None)
+    if not item:
+        await call.answer("Этот филиал не относится к специализации компании.", show_alert=True)
+        return
+    _, title, cost, revenue, expense, prestige_gain = item
+    level = company_level(company["prestige"])
+    item_level = INDUSTRIES[company["industry"]]["branches"].index(item)
+    with connect() as con:
+        count = con.execute("SELECT COUNT(*) AS n FROM company_branches WHERE user_id=%s", (call.from_user.id,)).fetchone()["n"]
+        player = con.execute("SELECT cash FROM players WHERE user_id=%s", (call.from_user.id,)).fetchone()
+        if item_level > level:
+            await call.answer("Этот филиал пока закрыт по уровню компании.", show_alert=True)
+            return
+        if count >= COMPANY_LEVELS[level]["slots"]:
+            await call.answer("Достигнут лимит филиалов.", show_alert=True)
+            return
+        if player["cash"] < cost:
+            await call.answer(f"Не хватает ${cost - player['cash']:,} наличными.", show_alert=True)
+            return
+        now = int(time.time())
+        con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s", (cost, call.from_user.id))
+        con.execute("INSERT INTO company_branches(user_id,branch_type,branch_name,purchase_cost,hourly_revenue,hourly_expense,last_collect,created_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)", (call.from_user.id, code, title, cost, revenue, expense, now, now))
+        con.execute("UPDATE player_companies SET total_invested=total_invested+%s, prestige=prestige+%s, reputation=LEAST(100,reputation+1) WHERE user_id=%s", (cost, prestige_gain, call.from_user.id))
+    dashboard = company_dashboard(call.from_user.id)
+    await call.message.edit_text(f"✅ <b>Филиал открыт: {title}</b>\nСтоимость: ${cost:,}\nВыручка: ${revenue:,}/час\nРасходы: ${expense:,}/час\nЧистый доход: ${revenue-expense:,}/час\n\n" + dashboard[0], reply_markup=company_keyboard(call.from_user.id))
+    await call.answer("Филиал успешно открыт!")
+
+
+@router.callback_query(F.data == "biz_collect")
+async def biz_collect(call: CallbackQuery):
+    now = int(time.time())
+    with connect() as con:
+        branches = con.execute("SELECT * FROM company_branches WHERE user_id=%s ORDER BY id", (call.from_user.id,)).fetchall()
+        if not branches:
+            await call.answer("У компании пока нет филиалов.", show_alert=True)
+            return
+        total_revenue = total_expenses = 0
+        for branch in branches:
+            hours = min(max(0, now - branch["last_collect"]), 24 * 3600) // 3600
+            if hours <= 0:
+                continue
+            total_revenue += hours * branch["hourly_revenue"]
+            total_expenses += hours * branch["hourly_expense"]
+            con.execute("UPDATE company_branches SET last_collect=%s WHERE id=%s", (now, branch["id"]))
+        profit = total_revenue - total_expenses
+        if total_revenue == 0:
+            await call.answer("Доход пока не накопился. Загляни позже.", show_alert=True)
+            return
+        con.execute("UPDATE player_companies SET total_revenue=total_revenue+%s,total_expenses=total_expenses+%s,prestige=prestige+%s,reputation=LEAST(100,reputation+%s) WHERE user_id=%s", (total_revenue, total_expenses, max(0, profit // 1000), max(0, profit // 10000), call.from_user.id))
+        if profit > 0:
+            con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s", (profit, call.from_user.id))
+    if profit > 0:
+        add_stat(call.from_user.id, "business_income", profit)
+        unlocked = check_achievements(call.from_user.id)
+    else:
+        unlocked = []
+    dashboard = company_dashboard(call.from_user.id)
+    result = f"💸 <b>Финансовый отчёт</b>\nВыручка: ${total_revenue:,}\nРасходы: ${total_expenses:,}\nЧистая прибыль: <b>${profit:,}</b>"
+    if profit > 0:
+        result += "\nПрибыль зачислена на твой баланс."
+    else:
+        result += "\nВ этот период расходы превысили выручку. Убыток учтён в статистике компании."
+    await call.message.edit_text(result + "\n\n" + dashboard[0] + achievement_notice(unlocked), reply_markup=company_keyboard(call.from_user.id))
+    await call.answer("Финансовый отчёт готов.")
+
+
+@router.callback_query(F.data == "biz_rename")
+async def biz_rename(call: CallbackQuery, state):
+    if not get_company(call.from_user.id):
+        await call.answer("Сначала создай компанию.", show_alert=True)
+        return
+    await state.set_state(CompanySetup.waiting_for_new_company_name)
+    await call.message.answer("✏️ Отправь новое название компании (от 3 до 32 символов).")
+    await call.answer()
+
+
+@router.message(CompanySetup.waiting_for_new_company_name)
+async def biz_save_new_name(message: Message, state):
+    name = (message.text or "").strip()
+    if not 3 <= len(name) <= 32 or any(ord(ch) < 32 for ch in name):
+        await message.answer("Название должно содержать от 3 до 32 символов. Попробуй ещё раз.")
+        return
+    with connect() as con:
+        con.execute("UPDATE player_companies SET name=%s WHERE user_id=%s", (name, message.from_user.id))
+    await state.clear()
+    dashboard = company_dashboard(message.from_user.id)
+    await message.answer("✅ Название компании обновлено.\n\n" + dashboard[0], reply_markup=company_keyboard(message.from_user.id))
+
+
+@router.callback_query(F.data == "biz_change")
+async def biz_change(call: CallbackQuery):
+    company = get_company(call.from_user.id)
+    if not company:
+        await call.answer("Сначала создай компанию.", show_alert=True)
+        return
+    level = company_level(company["prestige"])
+    cost = SPECIALIZATION_CHANGE_COSTS[level]
+    rows = [[InlineKeyboardButton(text=data["title"], callback_data=f"biz_change_to:{key}")]
+            for key, data in INDUSTRIES.items() if key != company["industry"]]
+    rows.append([InlineKeyboardButton(text="⬅️ К компании", callback_data="business")])
+    await call.message.edit_text(
+        f"🔄 <b>Смена специализации</b>\nТекущая отрасль: {INDUSTRIES[company['industry']]['title']}\nСтоимость: <b>${cost:,}</b>\nПотеря репутации: <b>20%</b>\n\nСтарые филиалы будут закрыты. Капитализация и финансовая история компании сохранятся. Выбери новую отрасль:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("biz_change_to:"))
+async def biz_change_to(call: CallbackQuery):
+    new_industry = call.data.split(":", 1)[1]
+    company = get_company(call.from_user.id)
+    if not company or new_industry not in INDUSTRIES or new_industry == company["industry"]:
+        await call.answer("Невозможно сменить специализацию.", show_alert=True)
+        return
+    level = company_level(company["prestige"])
+    cost = SPECIALIZATION_CHANGE_COSTS[level]
+    p = get_player(call.from_user)
+    if p["cash"] < cost:
+        await call.answer(f"Не хватает ${cost - p['cash']:,} наличными.", show_alert=True)
+        return
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🏪 Купить киоск — $3 000", callback_data="buy_kiosk")],
-        [InlineKeyboardButton(text="💸 Забрать доход", callback_data="collect")],
-        [InlineKeyboardButton(text="⬅️ В меню", callback_data="home")]
+        [InlineKeyboardButton(text="✅ Подтвердить смену", callback_data=f"biz_confirm:{new_industry}")],
+        [InlineKeyboardButton(text="⬅️ Отмена", callback_data="biz_change")]
     ])
     await call.message.edit_text(
-        f"🏢 <b>Бизнес</b>\nКиоск стоит $3 000 и приносит $100 в час (максимум за 24 часа).\n"
-        f"Твоих предприятий: {owned}\nНаличные: ${p['cash']:,}",
+        f"⚠️ <b>Подтверждение реорганизации</b>\nНовая отрасль: {INDUSTRIES[new_industry]['title']}\nСтоимость: <b>${cost:,}</b>\nРепутация: {company['reputation']} → {int(company['reputation'] * 0.8)}\n\nВсе действующие филиалы будут закрыты. Капитализация, престиж и финансовая история останутся.",
         reply_markup=kb
     )
     await call.answer()
 
 
-@router.callback_query(F.data == "buy_kiosk")
-async def buy_kiosk(call: CallbackQuery):
-    p = get_player(call.from_user)
-    if p["cash"] < 3000:
-        await call.answer("Нужно $3 000 наличными.", show_alert=True)
+@router.callback_query(F.data.startswith("biz_confirm:"))
+async def biz_confirm_change(call: CallbackQuery):
+    new_industry = call.data.split(":", 1)[1]
+    company = get_company(call.from_user.id)
+    if not company or new_industry not in INDUSTRIES or new_industry == company["industry"]:
+        await call.answer("Невозможно выполнить смену специализации.", show_alert=True)
         return
+    level = company_level(company["prestige"])
+    cost = SPECIALIZATION_CHANGE_COSTS[level]
     with connect() as con:
-        exists = con.execute(
-            "SELECT 1 FROM businesses WHERE user_id=%s AND business_id='kiosk'",
-            (call.from_user.id,)
-        ).fetchone()
-        if exists:
-            await call.answer("У тебя уже есть киоск.", show_alert=True)
+        player = con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE", (call.from_user.id,)).fetchone()
+        if not player or player["cash"] < cost:
+            await call.answer(f"Не хватает ${cost - (player['cash'] if player else 0):,} наличными.", show_alert=True)
             return
-        now = int(time.time())
-        con.execute(
-            "INSERT INTO businesses(user_id,business_id,bought_at,last_collect) VALUES(%s,%s,%s,%s)",
-            (call.from_user.id, "kiosk", now, now)
-        )
-        con.execute("UPDATE players SET cash=cash-3000 WHERE user_id=%s", (call.from_user.id,))
-    unlocked = check_achievements(call.from_user.id)
-    await call.message.edit_text(
-        "🏪 Ты купил киоск! Он приносит $100 в час.\n\n" + profile_text(get_player(call.from_user)) + achievement_notice(unlocked),
-        reply_markup=keyboard()
-    )
-    await call.answer("Покупка успешна!")
-
-
-@router.callback_query(F.data == "collect")
-async def collect(call: CallbackQuery):
-    now = int(time.time())
-    with connect() as con:
-        row = con.execute(
-            "SELECT * FROM businesses WHERE user_id=%s AND business_id='kiosk'",
-            (call.from_user.id,)
-        ).fetchone()
-        if not row:
-            await call.answer("Сначала купи киоск.", show_alert=True)
-            return
-        elapsed = min(now - row["last_collect"], 24 * 3600)
-        reward = (elapsed // 3600) * 100
-        if reward <= 0:
-            await call.answer("Доход пока не накопился. Загляни позже.", show_alert=True)
-            return
-        con.execute(
-            "UPDATE businesses SET last_collect=%s WHERE user_id=%s AND business_id='kiosk'",
-            (now, call.from_user.id)
-        )
-        con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s", (reward, call.from_user.id))
-    add_stat(call.from_user.id, "business_income", reward)
-    unlocked = check_achievements(call.from_user.id)
-    await call.message.edit_text(
-        f"💸 Ты забрал <b>${reward}</b> дохода!\n\n" + profile_text(get_player(call.from_user)) + achievement_notice(unlocked),
-        reply_markup=keyboard()
-    )
-    await call.answer("Доход получен!")
+        con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s", (cost, call.from_user.id))
+        con.execute("DELETE FROM company_branches WHERE user_id=%s", (call.from_user.id,))
+        con.execute("UPDATE player_companies SET industry=%s,reputation=GREATEST(0,FLOOR(reputation*0.8)::int),specialization_changes=specialization_changes+1 WHERE user_id=%s", (new_industry, call.from_user.id))
+    dashboard = company_dashboard(call.from_user.id)
+    await call.message.edit_text("✅ <b>Специализация успешно изменена!</b>\nВсе старые филиалы закрыты, история и капитализация сохранены.\n\n" + dashboard[0], reply_markup=company_keyboard(call.from_user.id))
+    await call.answer("Реорганизация завершена.")
 
 
 @router.callback_query(F.data == "help")
@@ -681,7 +1038,10 @@ async def help_cb(call: CallbackQuery):
         "• Новые профессии открываются за накопленный опыт.\n"
         "• Ежедневная награда — $750 раз в 24 часа.\n"
         "• Деньги можно хранить в банке.\n"
-        "• Киоск стоит $3 000 и приносит $100 в час.\n"
+        "• Создай одну компанию и выбери одну из 8 отраслей.\n"
+        "• Открывай филиалы, собирай чистую прибыль и повышай престиж компании.\n"
+        "• Уровни компании: частное предприятие, компания, холдинг и корпорация.\n"
+        "• Сменить специализацию можно за $50 000–$5 000 000 с потерей 20% репутации.\n"
         "• Это игровая валюта, она не имеет реальной денежной стоимости.",
         reply_markup=keyboard()
     )
@@ -718,7 +1078,7 @@ async def telegram_webhook(request: Request):
 @app.on_event("startup")
 async def startup():
     init_db()
-    log.info("Database initialized: PostgreSQL (game names enabled)")
+    log.info("Database initialized: PostgreSQL (career, achievements, companies enabled)")
     if WEBHOOK_BASE_URL:
         webhook_url = f"{WEBHOOK_BASE_URL}/telegram/webhook"
         await bot.set_webhook(webhook_url, secret_token=WEBHOOK_SECRET or None, drop_pending_updates=True)
