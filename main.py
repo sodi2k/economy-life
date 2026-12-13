@@ -98,6 +98,9 @@ def init_db():
         # Separate cooldown clocks by career tier; preserve all existing player data.
         for column in TIER_LAST_WORK_COLUMNS.values():
             con.execute(f"ALTER TABLE players ADD COLUMN IF NOT EXISTS {column} BIGINT NOT NULL DEFAULT 0")
+        con.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS work_shifts BIGINT NOT NULL DEFAULT 0")
+        con.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS work_earnings BIGINT NOT NULL DEFAULT 0")
+        con.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS current_job TEXT")
         con.execute("""
         CREATE TABLE IF NOT EXISTS businesses (
             user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
@@ -125,7 +128,8 @@ def get_player(user):
 def update_player(user_id, **fields):
     if not fields:
         return
-    allowed = {"cash", "bank", "xp", "level", "last_work", "last_daily", "username", "first_name", "game_name", "last_work_starter", "last_work_middle", "last_work_premium", "last_work_elite"}
+    allowed = {"cash", "bank", "xp", "level", "last_work", "last_daily", "username", "first_name", "game_name", "last_work_starter", "last_work_middle", "last_work_premium", "last_work_elite",
+               "work_shifts", "work_earnings", "current_job"}
     if not set(fields).issubset(allowed):
         raise ValueError("Invalid player field")
     keys = list(fields)
@@ -147,14 +151,49 @@ def keyboard():
     ])
 
 
+def career_next_job(xp):
+    jobs = []
+    for tier in JOB_TIERS.values():
+        jobs.extend(tier["jobs"].values())
+    jobs.sort(key=lambda job: job["required_xp"])
+    for job in jobs:
+        if xp < job["required_xp"]:
+            return job
+    return None
+
+
+def career_job_title(job_id):
+    for tier in JOB_TIERS.values():
+        for key, job in tier["jobs"].items():
+            if key == job_id:
+                return job["title"]
+    return None
+
+
 def profile_text(p):
     display_name = html.escape(p.get("game_name") or p["first_name"] or "Игрок")
+    current_job = career_job_title(p.get("current_job")) or "Пока не выбрана"
+    next_job = career_next_job(p["xp"])
+    if next_job:
+        remaining = max(0, next_job["required_xp"] - p["xp"])
+        progress_text = (
+            f"🎯 Следующая должность: <b>{next_job['title']}</b>\n"
+            f"📈 До открытия: <b>{p['xp']:,} / {next_job['required_xp']:,} XP</b> "
+            f"(осталось {remaining:,} XP)"
+        )
+    else:
+        progress_text = "🏆 Все профессии открыты! Ты достиг вершины карьеры."
     return (
         f"👤 <b>{display_name}</b>\n\n"
         f"💵 Наличные: <b>${p['cash']:,}</b>\n"
         f"🏦 В банке: <b>${p['bank']:,}</b>\n"
-        f"⭐ Уровень: <b>{p['level']}</b> (опыт: {p['xp']})\n"
-        f"💰 Общий капитал: <b>${p['cash'] + p['bank']:,}</b>"
+        f"⭐ Уровень: <b>{p['level']}</b> (опыт: {p['xp']:,} XP)\n"
+        f"💰 Общий капитал: <b>${p['cash'] + p['bank']:,}</b>\n\n"
+        f"💼 <b>Карьера</b>\n"
+        f"Текущая должность: <b>{current_job}</b>\n"
+        f"🧾 Отработано смен: <b>{p.get('work_shifts', 0):,}</b>\n"
+        f"💸 Заработано на работе: <b>${p.get('work_earnings', 0):,}</b>\n"
+        f"{progress_text}"
     )
 
 
@@ -292,7 +331,17 @@ async def take_job(call: CallbackQuery):
     reward, gained_xp = job["reward"], job["xp"]
     xp = p["xp"] + gained_xp
     level = max(1, xp // 250 + 1)
-    update_player(call.from_user.id, cash=p["cash"] + reward, xp=xp, level=level, last_work=now, **{last_work_column: now})
+    update_player(
+        call.from_user.id,
+        cash=p["cash"] + reward,
+        xp=xp,
+        level=level,
+        last_work=now,
+        work_shifts=p.get("work_shifts", 0) + 1,
+        work_earnings=p.get("work_earnings", 0) + reward,
+        current_job=job_id,
+        **{last_work_column: now}
+    )
     p = get_player(call.from_user)
     await call.message.edit_text(f"{job['title']}\n✅ Смена завершена!\nЗаработок: <b>${reward:,}</b>\nПолучено опыта: <b>+{gained_xp} XP</b>\nОбщий опыт: <b>{xp:,} XP</b>\n\n{profile_text(p)}", reply_markup=keyboard())
     await call.answer("Зарплата зачислена!")
