@@ -22,6 +22,7 @@ log = logging.getLogger("economy-life")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").strip().rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+ADMIN_USER_ID = os.getenv("ADMIN_USER_ID", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 START_BALANCE = 5000
@@ -255,6 +256,9 @@ class CompanySetup(StatesGroup):
     waiting_for_company_name = State()
     waiting_for_new_company_name = State()
 
+class AdminSetup(StatesGroup):
+    waiting_for_cash_amount = State()
+
 
 dp = Dispatcher(storage=MemoryStorage())
 router = Router()
@@ -289,6 +293,14 @@ def init_db():
         con.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS work_shifts BIGINT NOT NULL DEFAULT 0")
         con.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS work_earnings BIGINT NOT NULL DEFAULT 0")
         con.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS current_job TEXT")
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS admin_transactions (
+            id BIGSERIAL PRIMARY KEY,
+            admin_id BIGINT NOT NULL,
+            target_user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            amount BIGINT NOT NULL CHECK (amount > 0),
+            created_at BIGINT NOT NULL
+        )""")
         con.execute("""
         CREATE TABLE IF NOT EXISTS player_stats (
             user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
@@ -607,6 +619,99 @@ async def rename(call: CallbackQuery, state):
 async def cancel_name_change(message: Message, state):
     await state.clear()
     await message.answer("Изменение имени отменено.", reply_markup=keyboard())
+
+
+def is_admin(user_id):
+    return bool(ADMIN_USER_ID) and str(user_id) == ADMIN_USER_ID
+
+
+def admin_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💵 Выдать деньги себе", callback_data="admin:cash")],
+        [InlineKeyboardButton(text="👛 Мой баланс", callback_data="admin:balance")],
+        [InlineKeyboardButton(text="📊 Статистика игроков", callback_data="admin:stats")],
+        [InlineKeyboardButton(text="📜 История выдач", callback_data="admin:history")],
+        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")],
+    ])
+
+
+@router.message(Command("myid"))
+async def show_my_telegram_id(message: Message):
+    await message.answer(
+        f"Твой Telegram ID: <code>{message.from_user.id}</code>\n"
+        "Это числовой идентификатор аккаунта. Не публикуй его вместе с токеном бота или паролями."
+    )
+
+
+@router.message(Command("admin"), F.chat.type == "private")
+async def open_admin_panel(message: Message, state):
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ Доступ запрещён.")
+        return
+    await state.clear()
+    await message.answer("🔐 <b>Панель администратора Economy Life</b>\nВыбери действие:", reply_markup=admin_keyboard())
+
+
+@router.callback_query(F.data.startswith("admin:"))
+async def admin_actions(call: CallbackQuery, state):
+    if not is_admin(call.from_user.id) or call.message.chat.type != "private":
+        await call.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    action = call.data.split(":", 1)[1]
+    if action == "cash":
+        await state.set_state(AdminSetup.waiting_for_cash_amount)
+        await call.message.answer("💵 Введи сумму, которую нужно добавить на твой наличный баланс.\nДопустимо: целое число от $1 до $1 000 000 000.\nДля отмены отправь /cancel.")
+    elif action == "balance":
+        p = get_player(call.from_user)
+        await call.message.answer(f"👛 <b>Твой баланс</b>\nНаличные: <b>${p['cash']:,}</b>\nВ банке: <b>${p['bank']:,}</b>\nВсего: <b>${p['cash'] + p['bank']:,}</b>", reply_markup=admin_keyboard())
+    elif action == "stats":
+        with connect() as con:
+            row = con.execute("SELECT COUNT(*) AS players, COALESCE(SUM(cash),0) AS cash, COALESCE(SUM(bank),0) AS bank FROM players").fetchone()
+        await call.message.answer(f"📊 <b>Статистика Economy Life</b>\nИгроков: <b>{row['players']:,}</b>\nНаличные у игроков: <b>${row['cash']:,}</b>\nДеньги в банках: <b>${row['bank']:,}</b>", reply_markup=admin_keyboard())
+    elif action == "history":
+        with connect() as con:
+            rows = con.execute("SELECT amount, created_at FROM admin_transactions WHERE admin_id=%s ORDER BY id DESC LIMIT 10", (call.from_user.id,)).fetchall()
+        if rows:
+            lines = [f"• ${r['amount']:,} — {datetime.fromtimestamp(r['created_at']).strftime('%d.%m.%Y %H:%M')}" for r in rows]
+            body = "\n".join(lines)
+        else:
+            body = "Операций пока нет."
+        await call.message.answer("📜 <b>Последние выдачи денег</b>\n" + body, reply_markup=admin_keyboard())
+    await call.answer()
+
+
+@router.message(AdminSetup.waiting_for_cash_amount)
+async def admin_add_cash(message: Message, state):
+    if not is_admin(message.from_user.id) or message.chat.type != "private":
+        await state.clear()
+        await message.answer("⛔ Доступ запрещён.")
+        return
+    raw = (message.text or "").strip().replace(" ", "").replace(",", "")
+    if not raw.isdigit() or not 1 <= int(raw) <= 1_000_000_000:
+        await message.answer("Введи целое число от 1 до 1 000 000 000 или /cancel для отмены.")
+        return
+    amount = int(raw)
+    now = int(time.time())
+    # Lock the player row and record the grant in the same PostgreSQL transaction.
+    with connect() as con:
+        player = con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE", (message.from_user.id,)).fetchone()
+        if player is None:
+            get_player(message.from_user)
+            player = con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE", (message.from_user.id,)).fetchone()
+        con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s", (amount, message.from_user.id))
+        con.execute("INSERT INTO admin_transactions(admin_id,target_user_id,amount,created_at) VALUES(%s,%s,%s,%s)", (message.from_user.id, message.from_user.id, amount, now))
+        new_balance = player['cash'] + amount
+    await state.clear()
+    await message.answer(f"✅ Деньги добавлены.\nНачислено: <b>${amount:,}</b>\nНовый наличный баланс: <b>${new_balance:,}</b>", reply_markup=admin_keyboard())
+
+
+@router.message(Command("cancel"), AdminSetup.waiting_for_cash_amount)
+async def cancel_admin_action(message: Message, state):
+    await state.clear()
+    if is_admin(message.from_user.id):
+        await message.answer("Операция отменена.", reply_markup=admin_keyboard())
+    else:
+        await message.answer("Операция отменена.")
 
 
 @router.message(Command("menu"))
