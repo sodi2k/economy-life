@@ -310,6 +310,7 @@ def company_dashboard(user_id):
     level = company_level(company["prestige"])
     with connect() as con:
         branches = con.execute("SELECT * FROM company_branches WHERE user_id=%s ORDER BY id", (user_id,)).fetchall()
+        public = ipo_public_row(con,user_id)
     capital = company["total_invested"] + company["total_revenue"] - company["total_expenses"]
     net_total = company["total_revenue"] - company["total_expenses"]
     industry = INDUSTRIES.get(company["industry"], {}).get("title", "Неизвестная отрасль")
@@ -329,6 +330,8 @@ def company_dashboard(user_id):
         "━━━━━━━━━━━━━━",
         "<b>Филиалы:</b>"
     ]
+    if public:
+        lines.insert(3,f"📈 Публичная компания · бюджет ${public['treasury']:,}")
     if branches:
         for b in branches:
             net = b["hourly_revenue"] - b["hourly_expense"]
@@ -1820,6 +1823,8 @@ async def biz_buy(call: CallbackQuery):
     item_level = INDUSTRIES[company["industry"]]["branches"].index(item)
     with connect() as con:
         ipo_record(con, call.from_user.id, int(time.time()))
+        if ipo_public_row(con,call.from_user.id):
+            await call.answer('Публичная компания: прибыль начисляется автоматически; развитие через корпоративный бюджет появится в следующем этапе.',show_alert=True); return
         count = con.execute("SELECT COUNT(*) AS n FROM company_branches WHERE user_id=%s", (call.from_user.id,)).fetchone()["n"]
         player = con.execute("SELECT cash FROM players WHERE user_id=%s", (call.from_user.id,)).fetchone()
         if item_level > level:
@@ -1845,6 +1850,8 @@ async def biz_collect(call: CallbackQuery):
     now = int(time.time())
     with connect() as con:
         ipo_record(con, call.from_user.id, int(time.time()))
+        if ipo_public_row(con,call.from_user.id):
+            await call.answer('Публичная компания: прибыль начисляется автоматически; развитие через корпоративный бюджет появится в следующем этапе.',show_alert=True); return
         branches = con.execute("SELECT * FROM company_branches WHERE user_id=%s ORDER BY id", (call.from_user.id,)).fetchall()
         if not branches:
             await call.answer("У компании пока нет филиалов.", show_alert=True)
@@ -1955,6 +1962,8 @@ async def biz_confirm_change(call: CallbackQuery):
     cost = SPECIALIZATION_CHANGE_COSTS[level]
     with connect() as con:
         ipo_record(con, call.from_user.id, int(time.time()))
+        if ipo_public_row(con,call.from_user.id):
+            await call.answer('Публичная компания: прибыль начисляется автоматически; развитие через корпоративный бюджет появится в следующем этапе.',show_alert=True); return
         player = con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE", (call.from_user.id,)).fetchone()
         if not player or player["cash"] < cost:
             await call.answer(f"Не хватает ${cost - (player['cash'] if player else 0):,} наличными.", show_alert=True)
@@ -2575,6 +2584,7 @@ def exchange_home_view(con):
         InlineKeyboardButton(text="💼 Мой портфель", callback_data="exch_portfolio"),
         InlineKeyboardButton(text="🧾 История сделок", callback_data="exch_history"),
     ])
+    buttons.append([InlineKeyboardButton(text="🏢 Компании игроков", callback_data="ipo_market")])
     buttons.append([InlineKeyboardButton(text="💰 Дивиденды", callback_data="exch_dividends")])
     buttons.append([InlineKeyboardButton(text="⬅️ В банк", callback_data="bank")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -2815,6 +2825,37 @@ def ipo_init_db(con):
         revenue_seconds NUMERIC NOT NULL DEFAULT 0, expense_seconds NUMERIC NOT NULL DEFAULT 0,
         observed_seconds BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(user_id,day_end))""")
 
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_public (
+        user_id BIGINT PRIMARY KEY REFERENCES player_companies(user_id),
+        listed_at BIGINT NOT NULL, price_cents BIGINT NOT NULL CHECK(price_cents>0),
+        issued BIGINT NOT NULL DEFAULT 1000000, available BIGINT NOT NULL DEFAULT 300000,
+        treasury BIGINT NOT NULL DEFAULT 0, CHECK(available>=0 AND available<=issued))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_holdings (
+        company_id BIGINT REFERENCES ipo_public(user_id), user_id BIGINT REFERENCES players(user_id),
+        quantity BIGINT NOT NULL CHECK(quantity>=0), PRIMARY KEY(company_id,user_id))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_primary_trades (
+        id BIGSERIAL PRIMARY KEY, company_id BIGINT REFERENCES ipo_public(user_id),
+        user_id BIGINT REFERENCES players(user_id), quantity BIGINT NOT NULL,
+        amount BIGINT NOT NULL, created_at BIGINT NOT NULL)""")
+
+
+def ipo_public_row(con, uid):
+    return con.execute("SELECT * FROM ipo_public WHERE user_id=%s",(uid,)).fetchone()
+
+
+def ipo_collect_public(con, uid, now):
+    # Caller holds the company advisory lock.
+    if not ipo_public_row(con,uid): return
+    r=e=0
+    for b in con.execute("SELECT * FROM company_branches WHERE user_id=%s FOR UPDATE",(uid,)).fetchall():
+        hours=max(0,now-b['last_collect'])//3600
+        if hours:
+            r+=hours*b['hourly_revenue']; e+=hours*b['hourly_expense']
+            con.execute("UPDATE company_branches SET last_collect=last_collect+%s WHERE id=%s",(hours*3600,b['id']))
+    if r or e:
+        con.execute("UPDATE ipo_public SET treasury=treasury+%s WHERE user_id=%s",(r-e,uid))
+        con.execute("UPDATE player_companies SET total_revenue=total_revenue+%s,total_expenses=total_expenses+%s,prestige=prestige+%s WHERE user_id=%s",(r,e,max(0,(r-e)//1000),uid))
+
 
 def ipo_record(con, uid, now):
     con.execute("SELECT pg_advisory_xact_lock(%s)", (uid,))
@@ -2864,8 +2905,83 @@ async def ipo_status(call: CallbackQuery):
     valuation,assets,avg,count,checks=result
     lines=['📈 <b>Подготовка к IPO</b>',f'Предварительная оценка: ${valuation:,}',f'Активы: ${assets:,}',f'Средняя операционная прибыль: ${avg:,}/день',f'Полных дней наблюдения: {count}/7','']
     lines.extend(('✅ ' if ok else '❌ ')+label for ok,label in checks)
-    lines+=['','Размещение акций пока недоступно. История собирается автоматически.']
-    await call.message.edit_text('\n'.join(lines),reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='⬅️ К компании',callback_data='business')]]))
+    with connect() as con:
+        public=ipo_public_row(con,call.from_user.id)
+    if public:
+        lines=['📈 <b>Публичная компания</b>',f"Корпоративный бюджет: ${public['treasury']:,}",f"Цена размещения: ${public['price_cents']/100:.2f}",f"Доступно акций: {public['available']:,}"]
+    rows=[[InlineKeyboardButton(text='⬅️ К компании',callback_data='business')]]
+    if not public and all(ok for ok,_ in checks):
+        rows.insert(0,[InlineKeyboardButton(text='Подтвердить IPO ($250 000)',callback_data='ipo_launch')])
+    await call.message.edit_text('\n'.join(lines),reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
+
+
+@router.callback_query(F.data == 'ipo_launch')
+async def ipo_launch(call: CallbackQuery):
+    uid=call.from_user.id; now=int(time.time())
+    with connect() as con:
+        con.execute("SELECT pg_advisory_xact_lock(%s)",(uid,))
+        if ipo_public_row(con,uid):
+            await call.answer('Компания уже публичная.',show_alert=True); return
+        con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE",(uid,))
+        result=ipo_assessment(con,uid,now)
+        if not result or not all(ok for ok,_ in result[4]):
+            await call.answer('Требования IPO не выполнены.',show_alert=True); return
+        price=max(1,(result[0]*100+500000)//1000000)
+        con.execute("UPDATE players SET cash=cash-250000 WHERE user_id=%s",(uid,))
+        con.execute("INSERT INTO ipo_public(user_id,listed_at,price_cents) VALUES(%s,%s,%s)",(uid,now,price))
+        con.execute("INSERT INTO ipo_holdings VALUES(%s,%s,700000)",(uid,uid))
+        # Uncollected private income is settled under the old rules before switching.
+        r=e=0
+        for b in con.execute("SELECT * FROM company_branches WHERE user_id=%s FOR UPDATE",(uid,)).fetchall():
+            h=min(86400,max(0,now-b['last_collect']))//3600
+            r+=h*b['hourly_revenue']; e+=h*b['hourly_expense']
+        con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s",(max(0,r-e),uid))
+        con.execute("UPDATE player_companies SET total_revenue=total_revenue+%s,total_expenses=total_expenses+%s WHERE user_id=%s",(r,e,uid))
+        con.execute("UPDATE company_branches SET last_collect=%s WHERE user_id=%s",(now,uid))
+    await call.message.edit_text('✅ IPO завершено. Основателю начислено 700 000 акций, 300 000 доступны инвесторам.',reply_markup=company_keyboard(uid))
+    await call.answer()
+
+
+@router.callback_query(F.data == 'ipo_market')
+async def ipo_market(call: CallbackQuery):
+    with connect() as con:
+        companies=con.execute("SELECT p.*,c.name FROM ipo_public p JOIN player_companies c USING(user_id) ORDER BY p.user_id LIMIT 30").fetchall()
+    rows=[[InlineKeyboardButton(text=f"{c['name']} · ${c['price_cents']/100:.2f}",callback_data=f"ipo_view:{c['user_id']}")] for c in companies]
+    rows.append([InlineKeyboardButton(text='⬅️ Биржа',callback_data='exchange')])
+    await call.message.edit_text('🏢 Компании игроков — первичное размещение' if companies else 'Публичных компаний пока нет.',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith('ipo_view:'))
+async def ipo_view(call: CallbackQuery):
+    uid=int(call.data.split(':')[1])
+    with connect() as con:
+        c=con.execute("SELECT p.*,c.name FROM ipo_public p JOIN player_companies c USING(user_id) WHERE p.user_id=%s",(uid,)).fetchone()
+        h=con.execute("SELECT quantity FROM ipo_holdings WHERE company_id=%s AND user_id=%s",(uid,call.from_user.id)).fetchone()
+    if not c: await call.answer('Компания не найдена'); return
+    rows=[[InlineKeyboardButton(text=f'Купить {q} акций',callback_data=f'ipo_buy:{uid}:{q}')] for q in (1,10,100,1000,10000) if q<=c['available']]
+    rows.append([InlineKeyboardButton(text='⬅️ Компании',callback_data='ipo_market')])
+    await call.message.edit_text(f"🏢 <b>{html.escape(c['name'])}</b>\nЦена: ${c['price_cents']/100:.2f}\nСвободно: {c['available']:,}\nВаши акции: {h['quantity'] if h else 0:,}\nБюджет: ${c['treasury']:,}\nВторичная торговля пока недоступна.",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith('ipo_buy:'))
+async def ipo_buy(call: CallbackQuery):
+    _,cid,qty=call.data.split(':'); cid=int(cid); qty=int(qty); uid=call.from_user.id
+    if qty not in (1,10,100,1000,10000): await call.answer('Недопустимое количество'); return
+    with connect() as con:
+        con.execute("SELECT pg_advisory_xact_lock(%s)",(cid,))
+        c=con.execute("SELECT * FROM ipo_public WHERE user_id=%s FOR UPDATE",(cid,)).fetchone()
+        if not c or c['available']<qty: await call.answer('Недостаточно акций',show_alert=True); return
+        amount=(c['price_cents']*qty+99)//100; fee=(amount+99)//100
+        p=con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE",(uid,)).fetchone()
+        if not p or p['cash']<amount+fee: await call.answer('Недостаточно наличных',show_alert=True); return
+        con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s",(amount+fee,uid))
+        con.execute("UPDATE ipo_public SET available=available-%s,treasury=treasury+%s WHERE user_id=%s",(qty,amount,cid))
+        con.execute("INSERT INTO ipo_holdings VALUES(%s,%s,%s) ON CONFLICT(company_id,user_id) DO UPDATE SET quantity=ipo_holdings.quantity+EXCLUDED.quantity",(cid,uid,qty))
+        con.execute("INSERT INTO ipo_primary_trades(company_id,user_id,quantity,amount,created_at) VALUES(%s,%s,%s,%s,%s)",(cid,uid,qty,amount,int(time.time())))
+    await call.message.edit_text(f'✅ Куплено {qty:,} акций за ${amount:,}, комиссия ${fee:,}.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='К компаниям',callback_data='ipo_market')]]))
     await call.answer()
 
 
@@ -2874,6 +2990,7 @@ def exchange_tick_once():
         exchange_settle_all(con, int(time.time()))
         for row in con.execute("SELECT user_id FROM player_companies ORDER BY user_id").fetchall():
             ipo_record(con, row["user_id"], int(time.time()))
+            ipo_collect_public(con, row["user_id"], int(time.time()))
 
 
 async def exchange_background_loop():
