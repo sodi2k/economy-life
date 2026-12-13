@@ -351,6 +351,7 @@ def company_keyboard(user_id):
                 [InlineKeyboardButton(text="⬅️ В меню", callback_data="home")]]
         return InlineKeyboardMarkup(inline_keyboard=rows)
     rows = [
+        [InlineKeyboardButton(text="📈 Подготовка к IPO", callback_data="ipo_status")],
         [InlineKeyboardButton(text="🏬 Открыть филиал", callback_data="biz_branches")],
         [InlineKeyboardButton(text="💸 Собрать прибыль", callback_data="biz_collect")],
         [InlineKeyboardButton(text="✏️ Название компании", callback_data="biz_rename")],
@@ -584,6 +585,7 @@ def init_db():
         )""")
 
         exchange_init_db(con)
+        ipo_init_db(con)
 
         # Migrate existing kiosk owners into a retail company without deleting their legacy record.
         con.execute("""
@@ -1817,6 +1819,7 @@ async def biz_buy(call: CallbackQuery):
     level = company_level(company["prestige"])
     item_level = INDUSTRIES[company["industry"]]["branches"].index(item)
     with connect() as con:
+        ipo_record(con, call.from_user.id, int(time.time()))
         count = con.execute("SELECT COUNT(*) AS n FROM company_branches WHERE user_id=%s", (call.from_user.id,)).fetchone()["n"]
         player = con.execute("SELECT cash FROM players WHERE user_id=%s", (call.from_user.id,)).fetchone()
         if item_level > level:
@@ -1841,6 +1844,7 @@ async def biz_buy(call: CallbackQuery):
 async def biz_collect(call: CallbackQuery):
     now = int(time.time())
     with connect() as con:
+        ipo_record(con, call.from_user.id, int(time.time()))
         branches = con.execute("SELECT * FROM company_branches WHERE user_id=%s ORDER BY id", (call.from_user.id,)).fetchall()
         if not branches:
             await call.answer("У компании пока нет филиалов.", show_alert=True)
@@ -1950,6 +1954,7 @@ async def biz_confirm_change(call: CallbackQuery):
     level = company_level(company["prestige"])
     cost = SPECIALIZATION_CHANGE_COSTS[level]
     with connect() as con:
+        ipo_record(con, call.from_user.id, int(time.time()))
         player = con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE", (call.from_user.id,)).fetchone()
         if not player or player["cash"] < cost:
             await call.answer(f"Не хватает ${cost - (player['cash'] if player else 0):,} наличными.", show_alert=True)
@@ -2799,9 +2804,76 @@ async def home(call: CallbackQuery):
 EXCHANGE_TICK_SECONDS = 60
 
 
+
+# IPO stage 1: prospective operating history and eligibility. No shares issued yet.
+def ipo_init_db(con):
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_observation (
+        user_id BIGINT PRIMARY KEY REFERENCES player_companies(user_id),
+        started_at BIGINT NOT NULL, last_at BIGINT NOT NULL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_daily (
+        user_id BIGINT NOT NULL REFERENCES player_companies(user_id), day_end BIGINT NOT NULL,
+        revenue_seconds NUMERIC NOT NULL DEFAULT 0, expense_seconds NUMERIC NOT NULL DEFAULT 0,
+        observed_seconds BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(user_id,day_end))""")
+
+
+def ipo_record(con, uid, now):
+    con.execute("SELECT pg_advisory_xact_lock(%s)", (uid,))
+    if not con.execute("SELECT 1 FROM player_companies WHERE user_id=%s",(uid,)).fetchone():
+        return
+    con.execute("INSERT INTO ipo_observation VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",(uid,now,now))
+    row=con.execute("SELECT * FROM ipo_observation WHERE user_id=%s FOR UPDATE",(uid,)).fetchone()
+    last=row['last_at']
+    rates=con.execute("SELECT COALESCE(SUM(hourly_revenue),0) AS r, COALESCE(SUM(hourly_expense),0) AS e FROM company_branches WHERE user_id=%s",(uid,)).fetchone()
+    while last<now:
+        boundary=dividend_boundary(last)
+        stop=min(now,boundary)
+        duration=stop-last
+        if duration<=0: raise RuntimeError('Invalid IPO day boundary')
+        con.execute("""INSERT INTO ipo_daily VALUES(%s,%s,%s,%s,%s)
+            ON CONFLICT(user_id,day_end) DO UPDATE SET
+            revenue_seconds=ipo_daily.revenue_seconds+EXCLUDED.revenue_seconds,
+            expense_seconds=ipo_daily.expense_seconds+EXCLUDED.expense_seconds,
+            observed_seconds=ipo_daily.observed_seconds+EXCLUDED.observed_seconds""",
+            (uid,boundary,rates['r']*duration,rates['e']*duration,duration))
+        last=stop
+    con.execute("UPDATE ipo_observation SET last_at=GREATEST(last_at,%s) WHERE user_id=%s",(now,uid))
+
+
+def ipo_assessment(con, uid, now):
+    ipo_record(con,uid,now)
+    c=con.execute("SELECT * FROM player_companies WHERE user_id=%s",(uid,)).fetchone()
+    if not c: return None
+    end=dividend_boundary(now)-86400
+    days=con.execute("SELECT * FROM ipo_daily WHERE user_id=%s AND day_end>%s AND day_end<=%s ORDER BY day_end",(uid,end-7*86400,end)).fetchall()
+    profits=[int((d['revenue_seconds']-d['expense_seconds'])/3600) for d in days if d['observed_seconds']==86400]
+    avg=sum(profits)//7
+    assets=int(con.execute("SELECT COALESCE(SUM(purchase_cost),0) AS n FROM company_branches WHERE user_id=%s",(uid,)).fetchone()['n'])
+    # Provisional dollar-denominated valuation components; not a market quote.
+    valuation=max(0,(40*max(0,avg)*365+30*assets+20*c['prestige']*1000+10*assets*c['reputation']//100)//100)
+    cash=con.execute("SELECT cash FROM players WHERE user_id=%s",(uid,)).fetchone()['cash']
+    checks=[(now-c['created_at']>=14*86400,'Возраст компании: 14 дней'),(c['prestige']>=7500,'Престиж: 7 500'),(valuation>=5000000,'Оценка: $5 000 000'),(len(profits)==7 and all(x>0 for x in profits),'7 полных прибыльных дней'),(cash>=250000,'Средства на IPO: $250 000')]
+    return valuation,assets,avg,len(profits),checks
+
+
+@router.callback_query(F.data == 'ipo_status')
+async def ipo_status(call: CallbackQuery):
+    with connect() as con:
+        result=ipo_assessment(con,call.from_user.id,int(time.time()))
+    if result is None:
+        await call.answer('Сначала создай компанию.',show_alert=True); return
+    valuation,assets,avg,count,checks=result
+    lines=['📈 <b>Подготовка к IPO</b>',f'Предварительная оценка: ${valuation:,}',f'Активы: ${assets:,}',f'Средняя операционная прибыль: ${avg:,}/день',f'Полных дней наблюдения: {count}/7','']
+    lines.extend(('✅ ' if ok else '❌ ')+label for ok,label in checks)
+    lines+=['','Размещение акций пока недоступно. История собирается автоматически.']
+    await call.message.edit_text('\n'.join(lines),reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='⬅️ К компании',callback_data='business')]]))
+    await call.answer()
+
+
 def exchange_tick_once():
     with connect() as con:
         exchange_settle_all(con, int(time.time()))
+        for row in con.execute("SELECT user_id FROM player_companies ORDER BY user_id").fetchall():
+            ipo_record(con, row["user_id"], int(time.time()))
 
 
 async def exchange_background_loop():
