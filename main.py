@@ -1,7 +1,9 @@
 import os
+import asyncio
 import time
 import logging
 import html
+import random
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from contextlib import closing
 from datetime import datetime, timezone
@@ -581,6 +583,8 @@ def init_db():
             created_at BIGINT NOT NULL
         )""")
 
+        exchange_init_db(con)
+
         # Migrate existing kiosk owners into a retail company without deleting their legacy record.
         con.execute("""
             INSERT INTO player_companies(user_id,name,industry,created_at,prestige,total_invested)
@@ -1111,6 +1115,7 @@ async def bank(call: CallbackQuery):
          InlineKeyboardButton(text="📈 Инвестиции", callback_data="bank_invest")],
         [InlineKeyboardButton(text="📋 Мои обязательства", callback_data="bank_overview")],
         [InlineKeyboardButton(text="₿ Криптовалюты и майнинг", callback_data="crypto")],
+        [InlineKeyboardButton(text="📊 Фондовая биржа", callback_data="exchange")],
         [InlineKeyboardButton(text="📜 История операций", callback_data="bank_history")],
         [InlineKeyboardButton(text="⬅️ В меню", callback_data="home")]
     ])
@@ -1129,6 +1134,7 @@ def bank_main_keyboard():
          InlineKeyboardButton(text="📈 Инвестиции", callback_data="bank_invest")],
         [InlineKeyboardButton(text="📋 Мои обязательства", callback_data="bank_overview")],
         [InlineKeyboardButton(text="₿ Криптовалюты и майнинг", callback_data="crypto")],
+        [InlineKeyboardButton(text="📊 Фондовая биржа", callback_data="exchange")],
         [InlineKeyboardButton(text="📜 История операций", callback_data="bank_history")],
         [InlineKeyboardButton(text="⬅️ В банк", callback_data="bank")]
     ])
@@ -2193,9 +2199,416 @@ async def help_cb(call: CallbackQuery):
         "• Сменить специализацию можно за $50 000–$5 000 000 с потерей 20% репутации.\n"
         "• Покупай недвижимость, транспорт и предметы роскоши, собирай престиж и открывай тематические возможности.\n"
         "• Недвижимость приносит аренду; имущество требует содержания. Редкие предметы можно выиграть на аукционе.\n"
+        "• Фондовая биржа в банке: акции мировых корпораций, их цена зависит от прибыли.\n"
         "• Это игровая валюта, она не имеет реальной денежной стоимости.",
         reply_markup=keyboard()
     )
+    await call.answer()
+
+
+# ===== Фондовая биржа и мировые корпорации (этап 1) =====
+EXCHANGE_FEE_RATE = 0.01
+EXCHANGE_DAILY_LIMIT = 0.10
+EXCHANGE_CAP_MULTIPLIER = 12
+EXCHANGE_PROFIT_WINDOW = 14 * 24 * 3600
+EXCHANGE_DAY = 24 * 3600
+EXCHANGE_EVENT_INTERVAL = 6 * 3600
+EXCHANGE_SHARES = 1_000_000
+EXCHANGE_MIN_PRICE = 0.01
+EXCHANGE_TRADE_SIZES = (1, 10, 100)
+
+# Fictional corporations. "capital" is the starting market capitalization.
+# Hourly profit is derived so that 12 x 14-day profit equals the starting capitalization.
+WORLD_CORPORATIONS = [
+    {"id": "northwea", "name": "Нортвеа Энерджи", "industry": "Энергетика", "capital": 40_000_000},
+    {"id": "astra", "name": "Астра Фарма", "industry": "Фармацевтика", "capital": 25_000_000},
+    {"id": "cyber", "name": "Кибертек", "industry": "Технологии", "capital": 100_000_000},
+    {"id": "glo", "name": "Гло-Логистик", "industry": "Логистика", "capital": 35_000_000},
+    {"id": "agro", "name": "Агро-Вектор", "industry": "Сельское хозяйство", "capital": 12_000_000},
+    {"id": "meridian", "name": "Меридиан Финанс", "industry": "Финансы", "capital": 80_000_000},
+    {"id": "titan", "name": "Титан Индастриз", "industry": "Промышленность", "capital": 50_000_000},
+    {"id": "lumen", "name": "Лумен Медиа", "industry": "Медиа и развлечения", "capital": 5_000_000},
+]
+EXCHANGE_CORP_IDS = {c["id"] for c in WORLD_CORPORATIONS}
+
+EXCHANGE_EVENT_TEMPLATES = [
+    {"title": "Крупный государственный контракт", "kind": "positive", "scale": "medium", "revenue": 1.15, "expense": 1.00},
+    {"title": "Выход на новые рынки", "kind": "positive", "scale": "minor", "revenue": 1.05, "expense": 1.00},
+    {"title": "Технологический прорыв", "kind": "positive", "scale": "major", "revenue": 1.30, "expense": 1.05},
+    {"title": "Снижение спроса", "kind": "negative", "scale": "minor", "revenue": 0.95, "expense": 1.00},
+    {"title": "Судебный иск", "kind": "negative", "scale": "medium", "revenue": 0.90, "expense": 1.10},
+    {"title": "Финансовый кризис", "kind": "crisis", "scale": "major", "revenue": 0.65, "expense": 1.15},
+]
+EXCHANGE_EVENT_DURATION = {"minor": 6 * 3600, "medium": 24 * 3600, "major": 72 * 3600}
+EXCHANGE_EVENT_ICON = {"positive": "🟢", "negative": "🟠", "crisis": "🔴"}
+
+
+def exchange_init_db(con):
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS world_corporations (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            industry TEXT NOT NULL,
+            shares_total BIGINT NOT NULL,
+            shares_available BIGINT NOT NULL,
+            cash BIGINT NOT NULL DEFAULT 0,
+            revenue_hour BIGINT NOT NULL,
+            expense_hour BIGINT NOT NULL,
+            last_price NUMERIC(18,4) NOT NULL,
+            day_open_price NUMERIC(18,4) NOT NULL,
+            day_open_at BIGINT NOT NULL,
+            last_update BIGINT NOT NULL
+        )""")
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS corp_profit_log (
+            id BIGSERIAL PRIMARY KEY,
+            corp_id TEXT NOT NULL REFERENCES world_corporations(id) ON DELETE CASCADE,
+            period_end BIGINT NOT NULL,
+            profit BIGINT NOT NULL
+        )""")
+    con.execute("CREATE INDEX IF NOT EXISTS corp_profit_log_idx ON corp_profit_log(corp_id, period_end)")
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS corp_events (
+            id BIGSERIAL PRIMARY KEY,
+            corp_id TEXT NOT NULL REFERENCES world_corporations(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            scale TEXT NOT NULL,
+            revenue_mult NUMERIC(8,4) NOT NULL,
+            expense_mult NUMERIC(8,4) NOT NULL,
+            starts_at BIGINT NOT NULL,
+            ends_at BIGINT NOT NULL
+        )""")
+    con.execute("CREATE TABLE IF NOT EXISTS exchange_meta (key TEXT PRIMARY KEY, value BIGINT NOT NULL)")
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS stock_holdings (
+            user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            corp_id TEXT NOT NULL REFERENCES world_corporations(id) ON DELETE CASCADE,
+            shares BIGINT NOT NULL DEFAULT 0 CHECK (shares >= 0),
+            total_cost BIGINT NOT NULL DEFAULT 0,
+            PRIMARY KEY(user_id, corp_id)
+        )""")
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS stock_trades (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            corp_id TEXT NOT NULL REFERENCES world_corporations(id) ON DELETE CASCADE,
+            side TEXT NOT NULL,
+            shares BIGINT NOT NULL,
+            price NUMERIC(18,4) NOT NULL,
+            fee BIGINT NOT NULL,
+            total BIGINT NOT NULL,
+            created_at BIGINT NOT NULL
+        )""")
+
+    now = int(time.time())
+    for c in WORLD_CORPORATIONS:
+        profit_hour = c["capital"] / EXCHANGE_CAP_MULTIPLIER / (EXCHANGE_PROFIT_WINDOW / 3600)
+        expense_hour = round(profit_hour * 1.5)
+        revenue_hour = round(profit_hour) + expense_hour
+        price = c["capital"] / EXCHANGE_SHARES
+        created = con.execute("""
+            INSERT INTO world_corporations(id,name,industry,shares_total,shares_available,cash,
+                revenue_hour,expense_hour,last_price,day_open_price,day_open_at,last_update)
+            VALUES(%s,%s,%s,%s,%s,0,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT (id) DO NOTHING RETURNING id""",
+            (c["id"], c["name"], c["industry"], EXCHANGE_SHARES, EXCHANGE_SHARES,
+             revenue_hour, expense_hour, price, price, now, now)).fetchone()
+        if created:
+            # Seed the 14-day profit window so the starting capitalization matches the design.
+            con.execute("INSERT INTO corp_profit_log(corp_id,period_end,profit) VALUES(%s,%s,%s)",
+                        (c["id"], now, round(c["capital"] / EXCHANGE_CAP_MULTIPLIER)))
+    con.execute("INSERT INTO exchange_meta(key,value) VALUES('next_event_at',%s) ON CONFLICT (key) DO NOTHING",
+                (now + EXCHANGE_EVENT_INTERVAL,))
+
+
+def exchange_maybe_new_event(con, now):
+    row = con.execute("SELECT value FROM exchange_meta WHERE key='next_event_at' FOR UPDATE").fetchone()
+    if row is None or now < row["value"]:
+        return
+    corp = random.choice(WORLD_CORPORATIONS)
+    tpl = random.choice(EXCHANGE_EVENT_TEMPLATES)
+    con.execute("""
+        INSERT INTO corp_events(corp_id,title,kind,scale,revenue_mult,expense_mult,starts_at,ends_at)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (corp["id"], tpl["title"], tpl["kind"], tpl["scale"], tpl["revenue"], tpl["expense"],
+         now, now + EXCHANGE_EVENT_DURATION[tpl["scale"]]))
+    con.execute("UPDATE exchange_meta SET value=%s WHERE key='next_event_at'", (now + EXCHANGE_EVENT_INTERVAL,))
+
+
+def exchange_settle_all(con, now):
+    """Accrue corporate profit up to `now`, update quotes and maybe generate an event."""
+    corps = con.execute("SELECT * FROM world_corporations ORDER BY id FOR UPDATE").fetchall()
+    events = con.execute("SELECT * FROM corp_events WHERE ends_at > %s AND starts_at <= %s", (now, now)).fetchall()
+    for corp in corps:
+        cid = corp["id"]
+        hours = max(0, now - corp["last_update"]) / 3600
+        rev_mult, exp_mult = 1.0, 1.0
+        for ev in events:
+            if ev["corp_id"] == cid:
+                rev_mult *= float(ev["revenue_mult"])
+                exp_mult *= float(ev["expense_mult"])
+        profit = int(round((corp["revenue_hour"] * rev_mult - corp["expense_hour"] * exp_mult) * hours))
+        if hours > 0:
+            con.execute("INSERT INTO corp_profit_log(corp_id,period_end,profit) VALUES(%s,%s,%s)", (cid, now, profit))
+        con.execute("DELETE FROM corp_profit_log WHERE corp_id=%s AND period_end<=%s",
+                    (cid, now - EXCHANGE_PROFIT_WINDOW))
+        profit14 = con.execute("SELECT COALESCE(SUM(profit),0) AS total FROM corp_profit_log WHERE corp_id=%s",
+                               (cid,)).fetchone()["total"]
+
+        # Capitalization = 12 x 14-day net profit; price = capitalization / shares.
+        raw_price = max(EXCHANGE_CAP_MULTIPLIER * float(profit14) / corp["shares_total"], EXCHANGE_MIN_PRICE)
+
+        day_open = float(corp["day_open_price"])
+        day_open_at = corp["day_open_at"]
+        if now - day_open_at >= EXCHANGE_DAY:
+            day_open = float(corp["last_price"])
+            day_open_at = now
+        price = min(max(raw_price, day_open * (1 - EXCHANGE_DAILY_LIMIT)), day_open * (1 + EXCHANGE_DAILY_LIMIT))
+        price = max(price, EXCHANGE_MIN_PRICE)
+
+        con.execute("""
+            UPDATE world_corporations
+            SET cash=cash+%s, last_price=%s, day_open_price=%s, day_open_at=%s, last_update=%s
+            WHERE id=%s""",
+            (profit, round(price, 4), round(day_open, 4), day_open_at, now, cid))
+
+    exchange_maybe_new_event(con, now)
+
+
+def exchange_quote(corp):
+    price = float(corp["last_price"])
+    open_price = float(corp["day_open_price"])
+    change = (price / open_price - 1) * 100 if open_price > 0 else 0.0
+    return price, change
+
+
+def exchange_arrow(change):
+    return "▲" if change >= 0 else "▼"
+
+
+def exchange_trade(user_id, corp_id, side, qty):
+    if corp_id not in EXCHANGE_CORP_IDS or qty not in EXCHANGE_TRADE_SIZES:
+        return False, "Неизвестная компания или объём."
+    now = int(time.time())
+    with connect() as con:
+        exchange_settle_all(con, now)
+        corp = con.execute("SELECT * FROM world_corporations WHERE id=%s", (corp_id,)).fetchone()
+        player = con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE", (user_id,)).fetchone()
+        if player is None:
+            return False, "Сначала откройте игру через /start."
+        holding = con.execute(
+            "SELECT shares,total_cost FROM stock_holdings WHERE user_id=%s AND corp_id=%s FOR UPDATE",
+            (user_id, corp_id)).fetchone()
+
+        price = float(corp["last_price"])
+        cost = int(round(price * qty))
+        fee = int(round(cost * EXCHANGE_FEE_RATE))
+
+        if side == "buy":
+            total = cost + fee
+            if corp["shares_available"] < qty:
+                return False, "В свободном обращении недостаточно акций."
+            if player["cash"] < total:
+                return False, f"Недостаточно наличных. Нужно ${total:,}."
+            con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s", (total, user_id))
+            con.execute("UPDATE world_corporations SET shares_available=shares_available-%s WHERE id=%s",
+                        (qty, corp_id))
+            con.execute("""
+                INSERT INTO stock_holdings(user_id,corp_id,shares,total_cost) VALUES(%s,%s,%s,%s)
+                ON CONFLICT (user_id,corp_id) DO UPDATE SET
+                    shares=stock_holdings.shares+EXCLUDED.shares,
+                    total_cost=stock_holdings.total_cost+EXCLUDED.total_cost""",
+                (user_id, corp_id, qty, cost))
+            message = f"Куплено {qty} акций за ${total:,} (комиссия ${fee:,})."
+        else:
+            if holding is None or holding["shares"] < qty:
+                return False, "Недостаточно акций для продажи."
+            total = cost - fee
+            cost_basis = int(round(holding["total_cost"] * qty / holding["shares"]))
+            con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s", (total, user_id))
+            con.execute("UPDATE world_corporations SET shares_available=shares_available+%s WHERE id=%s",
+                        (qty, corp_id))
+            if holding["shares"] == qty:
+                con.execute("DELETE FROM stock_holdings WHERE user_id=%s AND corp_id=%s", (user_id, corp_id))
+            else:
+                con.execute("""UPDATE stock_holdings SET shares=shares-%s, total_cost=total_cost-%s
+                               WHERE user_id=%s AND corp_id=%s""", (qty, cost_basis, user_id, corp_id))
+            message = f"Продано {qty} акций, получено ${total:,} (комиссия ${fee:,})."
+
+        con.execute("""
+            INSERT INTO stock_trades(user_id,corp_id,side,shares,price,fee,total,created_at)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (user_id, corp_id, side, qty, round(price, 4), fee, total, now))
+    return True, message
+
+
+def exchange_home_view(con):
+    corps = con.execute("SELECT * FROM world_corporations ORDER BY name").fetchall()
+    lines = [
+        "📊 <b>Фондовая биржа Economy Life</b>",
+        "Котировки мировых корпораций. Цена зависит от их прибыли за 14 дней и игровых событий.",
+        "",
+    ]
+    buttons = []
+    for c in corps:
+        price, change = exchange_quote(c)
+        lines.append(f"{c['name']}: <b>${price:,.2f}</b> {exchange_arrow(change)} {change:+.2f}%")
+        buttons.append([InlineKeyboardButton(text=f"{c['name']} · ${price:,.2f}", callback_data=f"exch_corp:{c['id']}")])
+    buttons.append([
+        InlineKeyboardButton(text="💼 Мой портфель", callback_data="exch_portfolio"),
+        InlineKeyboardButton(text="🧾 История сделок", callback_data="exch_history"),
+    ])
+    buttons.append([InlineKeyboardButton(text="⬅️ В банк", callback_data="bank")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def exchange_corp_view(con, user_id, corp_id):
+    now = int(time.time())
+    corp = con.execute("SELECT * FROM world_corporations WHERE id=%s", (corp_id,)).fetchone()
+    if corp is None:
+        return None
+    price, change = exchange_quote(corp)
+    holding = con.execute("SELECT shares FROM stock_holdings WHERE user_id=%s AND corp_id=%s",
+                          (user_id, corp_id)).fetchone()
+    my_shares = holding["shares"] if holding else 0
+    events = con.execute(
+        "SELECT * FROM corp_events WHERE corp_id=%s AND ends_at>%s ORDER BY starts_at DESC",
+        (corp_id, now)).fetchall()
+    profit_hour = corp["revenue_hour"] - corp["expense_hour"]
+    capitalization = price * corp["shares_total"]
+
+    lines = [
+        f"🏢 <b>{corp['name']}</b>",
+        f"Отрасль: {corp['industry']}",
+        "",
+        f"Котировка: <b>${price:,.2f}</b> {exchange_arrow(change)} {change:+.2f}% за день",
+        f"Капитализация: ${capitalization:,.0f}",
+        f"Акций в свободном обращении: {corp['shares_available']:,} из {corp['shares_total']:,}",
+        f"Базовая прибыль: ${profit_hour:,} в час",
+        f"Денежные резервы: ${corp['cash']:,}",
+        f"Ваш пакет: {my_shares:,} акций",
+    ]
+    if events:
+        lines += ["", "<b>Активные события:</b>"]
+        for ev in events:
+            hours_left = max(1, (ev["ends_at"] - now + 3599) // 3600)
+            icon = EXCHANGE_EVENT_ICON.get(ev["kind"], "•")
+            lines.append(f"{icon} {ev['title']}, ещё {hours_left} ч.")
+    else:
+        lines += ["", "Активных событий нет."]
+    lines += ["", "Комиссия 1% при покупке и продаже."]
+
+    buy_row = [InlineKeyboardButton(text=f"Купить {q}", callback_data=f"exch_buy:{corp_id}:{q}") for q in EXCHANGE_TRADE_SIZES]
+    sell_row = [InlineKeyboardButton(text=f"Продать {q}", callback_data=f"exch_sell:{corp_id}:{q}") for q in EXCHANGE_TRADE_SIZES]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        buy_row, sell_row,
+        [InlineKeyboardButton(text="⬅️ К котировкам", callback_data="exchange")],
+    ])
+    return "\n".join(lines), kb
+
+
+async def exchange_safe_edit(call, text, kb):
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except Exception as exc:
+        log.info("Exchange message not updated: %s", exc)
+
+
+@router.callback_query(F.data == "exchange")
+async def exchange_home(call: CallbackQuery):
+    get_player(call.from_user)
+    with connect() as con:
+        exchange_settle_all(con, int(time.time()))
+        text, kb = exchange_home_view(con)
+    await exchange_safe_edit(call, text, kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("exch_corp:"))
+async def exchange_corp(call: CallbackQuery):
+    corp_id = call.data.split(":", 1)[1]
+    get_player(call.from_user)
+    with connect() as con:
+        exchange_settle_all(con, int(time.time()))
+        view = exchange_corp_view(con, call.from_user.id, corp_id)
+    if view is None:
+        await call.answer("Компания не найдена.", show_alert=True)
+        return
+    await exchange_safe_edit(call, *view)
+    await call.answer()
+
+
+async def exchange_trade_handler(call: CallbackQuery, side: str):
+    try:
+        _, corp_id, qty_text = call.data.split(":")
+        qty = int(qty_text)
+    except ValueError:
+        await call.answer("Неверный запрос.", show_alert=True)
+        return
+    get_player(call.from_user)
+    ok, message = exchange_trade(call.from_user.id, corp_id, side, qty)
+    with connect() as con:
+        view = exchange_corp_view(con, call.from_user.id, corp_id)
+    if view is not None:
+        await exchange_safe_edit(call, *view)
+    await call.answer(message, show_alert=not ok)
+
+
+@router.callback_query(F.data.startswith("exch_buy:"))
+async def exchange_buy(call: CallbackQuery):
+    await exchange_trade_handler(call, "buy")
+
+
+@router.callback_query(F.data.startswith("exch_sell:"))
+async def exchange_sell(call: CallbackQuery):
+    await exchange_trade_handler(call, "sell")
+
+
+@router.callback_query(F.data == "exch_portfolio")
+async def exchange_portfolio(call: CallbackQuery):
+    get_player(call.from_user)
+    with connect() as con:
+        exchange_settle_all(con, int(time.time()))
+        rows = con.execute("""
+            SELECT h.shares, h.total_cost, c.name, c.last_price
+            FROM stock_holdings h JOIN world_corporations c ON c.id=h.corp_id
+            WHERE h.user_id=%s ORDER BY c.name""", (call.from_user.id,)).fetchall()
+    lines = ["💼 <b>Инвестиционный портфель</b>", ""]
+    if not rows:
+        lines.append("Акций пока нет. Откройте котировки на бирже и купите пакет.")
+    total_value = total_cost = 0
+    for r in rows:
+        value = int(round(float(r["last_price"]) * r["shares"]))
+        pnl = value - r["total_cost"]
+        avg = r["total_cost"] / r["shares"]
+        total_value += value
+        total_cost += r["total_cost"]
+        lines.append(f"{r['name']}: {r['shares']:,} шт., средняя ${avg:,.2f}, стоимость ${value:,}, результат ${pnl:+,}")
+    if rows:
+        lines += ["", f"Итого: ${total_value:,} (вложено ${total_cost:,}, результат ${total_value - total_cost:+,})"]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К котировкам", callback_data="exchange")]])
+    await exchange_safe_edit(call, "\n".join(lines), kb)
+    await call.answer()
+
+
+@router.callback_query(F.data == "exch_history")
+async def exchange_history(call: CallbackQuery):
+    get_player(call.from_user)
+    with connect() as con:
+        rows = con.execute("""
+            SELECT t.side, t.shares, t.price, t.fee, t.created_at, c.name
+            FROM stock_trades t JOIN world_corporations c ON c.id=t.corp_id
+            WHERE t.user_id=%s ORDER BY t.id DESC LIMIT 10""", (call.from_user.id,)).fetchall()
+    lines = ["🧾 <b>История сделок</b> (время UTC)", ""]
+    if not rows:
+        lines.append("Сделок пока не было.")
+    for r in rows:
+        when = datetime.fromtimestamp(r["created_at"], tz=timezone.utc).strftime("%d.%m %H:%M")
+        side = "Покупка" if r["side"] == "buy" else "Продажа"
+        lines.append(f"{when} · {side} {r['name']}: {r['shares']:,} шт. по ${float(r['price']):,.2f}, комиссия ${r['fee']:,}")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К котировкам", callback_data="exchange")]])
+    await exchange_safe_edit(call, "\n".join(lines), kb)
     await call.answer()
 
 
@@ -2203,6 +2616,27 @@ async def help_cb(call: CallbackQuery):
 async def home(call: CallbackQuery):
     await call.message.edit_text("🏙️ <b>Главное меню Economy Life</b>", reply_markup=keyboard())
     await call.answer()
+
+
+# ===== Фоновый расчёт биржи =====
+EXCHANGE_TICK_SECONDS = 60
+
+
+def exchange_tick_once():
+    with connect() as con:
+        exchange_settle_all(con, int(time.time()))
+
+
+async def exchange_background_loop():
+    # Runs independently of players: accrues corporate profit, updates quotes and generates events.
+    while True:
+        try:
+            await asyncio.to_thread(exchange_tick_once)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Exchange background tick failed")
+        await asyncio.sleep(EXCHANGE_TICK_SECONDS)
 
 
 @app.get("/")
@@ -2229,6 +2663,7 @@ async def telegram_webhook(request: Request):
 @app.on_event("startup")
 async def startup():
     init_db()
+    app.state.exchange_task = asyncio.create_task(exchange_background_loop())
     log.info("Database initialized: PostgreSQL (career, achievements, companies enabled)")
     if WEBHOOK_BASE_URL:
         webhook_url = f"{WEBHOOK_BASE_URL}/telegram/webhook"
@@ -2240,5 +2675,8 @@ async def startup():
 
 @app.on_event("shutdown")
 async def shutdown():
+    task = getattr(app.state, "exchange_task", None)
+    if task is not None:
+        task.cancel()
     # Keep the Telegram webhook configured across Render restarts.
     await bot.session.close()
