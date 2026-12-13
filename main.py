@@ -589,6 +589,7 @@ def init_db():
 
         exchange_init_db(con)
         ipo_init_db(con)
+        gov_init(con)
 
         # Migrate existing kiosk owners into a retail company without deleting their legacy record.
         con.execute("""
@@ -1903,6 +1904,11 @@ async def biz_save_new_name(message: Message, state):
         await message.answer("Название должно содержать от 3 до 32 символов. Попробуй ещё раз.")
         return
     with connect() as con:
+        con.execute("SELECT pg_advisory_xact_lock(%s)",(message.from_user.id,))
+        if ipo_public_row(con,message.from_user.id):
+            await state.clear()
+            await message.answer("Переименование публичной компании пока недоступно.")
+            return
         con.execute("UPDATE player_companies SET name=%s WHERE user_id=%s", (name, message.from_user.id))
     await state.clear()
     dashboard = company_dashboard(message.from_user.id)
@@ -3015,6 +3021,7 @@ async def ipo_view(call: CallbackQuery):
     if not c: await call.answer('Компания не найдена'); return
     rows=[[InlineKeyboardButton(text=f'Купить {q} акций',callback_data=f'ipo_buy:{uid}:{q}')] for q in (1,10,100,1000,10000) if q<=c['available']]
     rows.extend([[InlineKeyboardButton(text='Продать / снять заявку',callback_data=f'ipo_offer:{uid}')],[InlineKeyboardButton(text='Заявки продавцов',callback_data=f'ipo_orders:{uid}')],[InlineKeyboardButton(text='Мои дивиденды',callback_data=f'ipo_div:{uid}')]])
+    rows.append([InlineKeyboardButton(text='🏛 Управление',callback_data=f'gov_view:{uid}')])
     rows.append([InlineKeyboardButton(text='⬅️ Компании',callback_data='ipo_market')])
     await call.message.edit_text(f"🏢 <b>{html.escape(c['name'])}</b>\nЦена: ${c['price_cents']/100:.2f}\nЗа сутки: {(c['price_cents']/ (c['open_cents'] or c['price_cents'])-1)*100:+.2f}%\nКапитализация: ${c['price_cents']*c['issued']/100:,.2f}\nСвободно: {c['available']:,}\nВаши акции: {h['quantity'] if h else 0:,}\nБюджет: ${c['treasury']:,}\nВторичная торговля: заявки игроков.",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
@@ -3160,6 +3167,99 @@ def exchange_tick_once():
             if c:
                 ipo_stage3_pay(con,c,int(time.time()))
                 ipo_update_quote(con,c,int(time.time()))
+
+
+
+def gov_init(con):
+    con.execute('CREATE TABLE IF NOT EXISTS ipo_management (company_id BIGINT PRIMARY KEY REFERENCES ipo_public(user_id), director BIGINT REFERENCES players(user_id))')
+    con.execute('INSERT INTO ipo_management SELECT user_id,user_id FROM ipo_public ON CONFLICT DO NOTHING')
+    con.execute('''CREATE TABLE IF NOT EXISTS ipo_proposals (id BIGSERIAL PRIMARY KEY, company_id BIGINT REFERENCES ipo_public(user_id), author BIGINT NOT NULL, kind TEXT NOT NULL, target BIGINT, issued BIGINT NOT NULL, deadline BIGINT NOT NULL, status TEXT NOT NULL DEFAULT 'open')''')
+    con.execute('''CREATE TABLE IF NOT EXISTS ipo_ballots (proposal_id BIGINT REFERENCES ipo_proposals(id), user_id BIGINT NOT NULL, weight BIGINT NOT NULL, choice BOOLEAN, PRIMARY KEY(proposal_id,user_id))''')
+
+
+def gov_weight(con,cid,uid):
+    r=con.execute('SELECT quantity FROM ipo_holdings WHERE company_id=%s AND user_id=%s',(cid,uid)).fetchone()
+    return r['quantity'] if r else 0
+
+
+def gov_finish(con,p,now):
+    if p['status']!='open': return
+    yes=con.execute('SELECT COALESCE(SUM(weight),0) AS n FROM ipo_ballots WHERE proposal_id=%s AND choice IS TRUE',(p['id'],)).fetchone()['n']
+    passed=yes*2>p['issued'] if p['kind'] in ('appoint','dismiss') else yes*4>=p['issued']*3
+    if passed or now>=p['deadline']:
+        status='approved' if passed else 'rejected'
+        if passed and p['kind'] in ('appoint','dismiss'):
+            con.execute('UPDATE ipo_management SET director=%s WHERE company_id=%s',(p['target'] if p['kind']=='appoint' else None,p['company_id']))
+            status='executed'
+        con.execute('UPDATE ipo_proposals SET status=%s WHERE id=%s',(status,p['id']))
+
+
+GOV_KINDS={'appoint':'Назначение себя руководителем','dismiss':'Увольнение руководителя','meeting':'Созыв собрания','spo':'Дополнительная эмиссия','industry':'Смена специализации','reorg':'Реорганизация','delist':'Уход с биржи','liquidate':'Ликвидация'}
+
+@router.callback_query(F.data.startswith('gov_view:'))
+async def gov_view(call: CallbackQuery):
+    cid=int(call.data.split(':')[1]); uid=call.from_user.id
+    with connect() as con:
+        c=ipo_public_row(con,cid)
+        if not c: await call.answer('Нет компании'); return
+        con.execute('SELECT pg_advisory_xact_lock(%s)',(cid,))
+        con.execute('INSERT INTO ipo_management VALUES(%s,%s) ON CONFLICT DO NOTHING',(cid,cid))
+        for p in con.execute("SELECT * FROM ipo_proposals WHERE company_id=%s AND status='open'",(cid,)).fetchall(): gov_finish(con,p,int(time.time()))
+        m=con.execute('SELECT director FROM ipo_management WHERE company_id=%s',(cid,)).fetchone()
+        h=gov_weight(con,cid,uid)
+        holders=con.execute('SELECT h.quantity,h.user_id,COALESCE(p.game_name,p.first_name,\'Игрок\') AS name FROM ipo_holdings h JOIN players p USING(user_id) WHERE h.company_id=%s AND h.quantity>0 ORDER BY h.quantity DESC LIMIT 20',(cid,)).fetchall()
+        proposals=con.execute('SELECT * FROM ipo_proposals WHERE company_id=%s ORDER BY id DESC LIMIT 15',(cid,)).fetchall()
+    lines=[f'🏛 Управление\nРуководитель: {m["director"] or "не назначен"}\nВаш пакет: {h/c["issued"]*100:.2f}%','Акционеры (до 20):']
+    lines += [f'{html.escape(r["name"])} · {r["quantity"]/c["issued"]*100:.2f}%' for r in holders]
+    rows=[]
+    if h*100>=c['issued']*5:
+        for k in GOV_KINDS:
+            if k=='meeting' and h*10<c['issued']: continue
+            rows.append([InlineKeyboardButton(text=GOV_KINDS[k],callback_data=f'gov_new:{cid}:{k}')])
+    rows += [[InlineKeyboardButton(text=f'#{p["id"]} {GOV_KINDS[p["kind"]]} · {p["status"]}',callback_data=f'gov_poll:{p["id"]}')] for p in proposals]
+    rows.append([InlineKeyboardButton(text='Назад',callback_data=f'ipo_view:{cid}')])
+    await call.message.edit_text('\n'.join(lines),reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)); await call.answer()
+
+@router.callback_query(F.data.startswith('gov_new:'))
+async def gov_new(call: CallbackQuery):
+    _,cid,k=call.data.split(':'); cid=int(cid); uid=call.from_user.id; now=int(time.time())
+    if k not in GOV_KINDS: await call.answer('Нет решения'); return
+    with connect() as con:
+        con.execute('SELECT pg_advisory_xact_lock(%s)',(cid,)); c=ipo_public_row(con,cid)
+        if not c or gov_weight(con,cid,uid)*100<c['issued']*(10 if k=='meeting' else 5): await call.answer('Недостаточно акций'); return
+        for p in con.execute("SELECT * FROM ipo_proposals WHERE company_id=%s AND status='open'",(cid,)).fetchall(): gov_finish(con,p,now)
+        if con.execute("SELECT id FROM ipo_proposals WHERE company_id=%s AND status='open'",(cid,)).fetchone(): await call.answer('Уже есть открытое голосование'); return
+        pid=con.execute('INSERT INTO ipo_proposals(company_id,author,kind,target,issued,deadline) VALUES(%s,%s,%s,%s,%s,%s) RETURNING id',(cid,uid,k,uid if k=='appoint' else None,c['issued'],now+86400)).fetchone()['id']
+        con.execute('INSERT INTO ipo_ballots(proposal_id,user_id,weight) SELECT %s,user_id,quantity FROM ipo_holdings WHERE company_id=%s AND quantity>0',(pid,cid))
+    await call.message.edit_text('Голосование открыто на 24 часа. Вес голосов зафиксирован.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Голосование',callback_data=f'gov_poll:{pid}')]])); await call.answer()
+
+@router.callback_query(F.data.startswith('gov_poll:'))
+async def gov_poll(call: CallbackQuery):
+    pid=int(call.data.split(':')[1]); uid=call.from_user.id
+    with connect() as con:
+        p=con.execute('SELECT * FROM ipo_proposals WHERE id=%s',(pid,)).fetchone()
+        if not p: await call.answer('Нет голосования'); return
+        con.execute('SELECT pg_advisory_xact_lock(%s)',(p['company_id'],)); p=con.execute('SELECT * FROM ipo_proposals WHERE id=%s',(pid,)).fetchone(); gov_finish(con,p,int(time.time())); p=con.execute('SELECT * FROM ipo_proposals WHERE id=%s',(pid,)).fetchone()
+        totals=con.execute('SELECT choice,SUM(weight) AS n FROM ipo_ballots WHERE proposal_id=%s GROUP BY choice',(pid,)).fetchall()
+        ballot=con.execute('SELECT * FROM ipo_ballots WHERE proposal_id=%s AND user_id=%s',(pid,uid)).fetchone()
+    counts={r['choice']:r['n'] for r in totals}; rows=[]
+    if p['status']=='open' and ballot and ballot['choice'] is None: rows.append([InlineKeyboardButton(text='За',callback_data=f'gov_vote:{pid}:1'),InlineKeyboardButton(text='Против',callback_data=f'gov_vote:{pid}:0')])
+    rows.append([InlineKeyboardButton(text='Назад',callback_data=f'gov_view:{p["company_id"]}')])
+    await call.message.edit_text(f'{GOV_KINDS[p["kind"]]}\nСтатус: {p["status"]}\nЗа: {counts.get(True,0):,}\nПротив: {counts.get(False,0):,}\nВсего выпущено: {p["issued"]:,}\nСтратегические решения пока только фиксируются.',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)); await call.answer()
+
+@router.callback_query(F.data.startswith('gov_vote:'))
+async def gov_vote(call: CallbackQuery):
+    _,pid,v=call.data.split(':'); pid=int(pid); uid=call.from_user.id
+    if v not in ('0','1'): await call.answer('Ошибка'); return
+    with connect() as con:
+        p=con.execute('SELECT * FROM ipo_proposals WHERE id=%s',(pid,)).fetchone()
+        if not p: await call.answer('Нет голосования'); return
+        con.execute('SELECT pg_advisory_xact_lock(%s)',(p['company_id'],)); p=con.execute('SELECT * FROM ipo_proposals WHERE id=%s',(pid,)).fetchone(); now=int(time.time())
+        if p['status']!='open' or now>=p['deadline']: gov_finish(con,p,now); await call.answer('Голосование закрыто'); return
+        r=con.execute('UPDATE ipo_ballots SET choice=%s WHERE proposal_id=%s AND user_id=%s AND choice IS NULL RETURNING weight',(v=='1',pid,uid)).fetchone()
+        if not r: await call.answer('Нет права голоса или голос уже учтён'); return
+        gov_finish(con,p,now)
+    await call.answer('Голос учтён'); await call.message.edit_text('Голос учтён.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Результаты',callback_data=f'gov_poll:{pid}')]]))
 
 
 async def exchange_background_loop():
