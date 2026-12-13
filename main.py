@@ -144,6 +144,7 @@ COMPANY_LEVELS = [
     {"name": "Холдинг", "min": 1050, "slots": 8},
     {"name": "Корпорация", "min": 4550, "slots": 20},
 ]
+COMPANY_CREATION_COST = 50000
 SPECIALIZATION_CHANGE_COSTS = [50000, 250000, 1250000, 5000000]
 
 def company_level(prestige):
@@ -786,10 +787,21 @@ async def biz_create(call: CallbackQuery):
     if get_company(call.from_user.id):
         await call.answer("У тебя уже есть компания.", show_alert=True)
         return
+    player = get_player(call.from_user)
+    if player["cash"] < COMPANY_CREATION_COST:
+        await call.answer(f"Для создания компании нужно $50 000. Сейчас у тебя ${player['cash']:,}.", show_alert=True)
+        return
     rows = [[InlineKeyboardButton(text=data["title"], callback_data=f"biz_ind:{key}")]
             for key, data in INDUSTRIES.items()]
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="business")])
-    await call.message.edit_text("🏭 <b>Выбери специализацию компании</b>\n\nПосле создания компания будет работать только в выбранной отрасли. Позже специализацию можно сменить за деньги.", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.message.edit_text(
+        "🏢 <b>Создание собственной компании</b>\n\n"
+        "Владение компанией — привилегия опытных предпринимателей.\n"
+        "💵 Стоимость регистрации: <b>$50 000</b>\n"
+        f"👛 Твой наличный баланс: <b>${player['cash']:,}</b>\n\n"
+        "Сумма будет списана после подтверждения названия и отрасли.\n"
+        "Выбери специализацию компании:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
 
 
@@ -821,11 +833,39 @@ async def biz_save_company(message: Message, state):
         await message.answer("Выбор отрасли потерялся. Открой раздел бизнеса и попробуй снова.", reply_markup=keyboard())
         return
     now = int(time.time())
+    created = False
     with connect() as con:
-        con.execute("INSERT INTO player_companies(user_id,name,industry,created_at) VALUES(%s,%s,%s,%s) ON CONFLICT(user_id) DO NOTHING", (message.from_user.id, name, industry, now))
+        # Lock the player's row so the registration fee cannot be bypassed by
+        # repeated callbacks/messages or concurrent requests.
+        player = con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE", (message.from_user.id,)).fetchone()
+        existing = con.execute("SELECT 1 FROM player_companies WHERE user_id=%s", (message.from_user.id,)).fetchone()
+        if existing:
+            await state.clear()
+            await message.answer("У тебя уже есть компания.", reply_markup=company_keyboard(message.from_user.id))
+            return
+        if not player or player["cash"] < COMPANY_CREATION_COST:
+            balance = player["cash"] if player else 0
+            await state.clear()
+            await message.answer(
+                f"❌ Для регистрации компании нужно <b>$50 000</b>.\n"
+                f"Твой наличный баланс: <b>${balance:,}</b>.\n\n"
+                "Накопи необходимый капитал и попробуй снова.",
+                reply_markup=company_keyboard(message.from_user.id))
+            return
+        con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s", (COMPANY_CREATION_COST, message.from_user.id))
+        con.execute("INSERT INTO player_companies(user_id,name,industry,created_at) VALUES(%s,%s,%s,%s)", (message.from_user.id, name, industry, now))
+        created = True
     await state.clear()
+    if not created:
+        return
+    unlocked = check_achievements(message.from_user.id)
     dashboard = company_dashboard(message.from_user.id)
-    await message.answer("🎉 <b>Компания создана!</b>\nПервая ступень — частное предприятие. Теперь можно открыть первый филиал.\n\n" + dashboard[0], reply_markup=company_keyboard(message.from_user.id))
+    await message.answer(
+        "🎉 <b>Компания зарегистрирована!</b>\n"
+        "Списано за регистрацию: <b>$50 000</b>.\n"
+        "Первая ступень — частное предприятие. Теперь можно открыть первый филиал.\n\n"
+        + dashboard[0] + achievement_notice(unlocked),
+        reply_markup=company_keyboard(message.from_user.id))
 
 
 @router.callback_query(F.data == "biz_branches")
