@@ -252,24 +252,55 @@ def achievement_notice(unlocked):
     return "".join(lines)
 
 
-def achievements_text(user_id):
+def achievement_categories():
+    return list(dict.fromkeys(item["category"] for item in ACHIEVEMENTS))
+
+
+def achievements_text(user_id, category_index=0):
     p = get_player(type("UserRef", (), {"id": user_id})())
     metrics = achievement_metrics(user_id, p)
     with connect() as con:
         rows = con.execute("SELECT achievement_id FROM player_achievements WHERE user_id=%s", (user_id,)).fetchall()
     claimed = {row["achievement_id"] for row in rows}
-    lines = [f"🏆 <b>Достижения Economy Life</b>\nОткрыто: <b>{len(claimed)}/{len(ACHIEVEMENTS)}</b>\n"]
-    current_category = None
-    for item in ACHIEVEMENTS:
-        if item["category"] != current_category:
-            current_category = item["category"]
-            lines.append(f"\n<b>{current_category}</b>")
+    categories = achievement_categories()
+    category_index = max(0, min(category_index, len(categories) - 1))
+    category = categories[category_index]
+    completed = sum(1 for item in ACHIEVEMENTS if item["id"] in claimed)
+    category_items = [item for item in ACHIEVEMENTS if item["category"] == category]
+    category_done = sum(1 for item in category_items if item["id"] in claimed)
+    lines = [
+        "🏆 <b>ДОСТИЖЕНИЯ ECONOMY LIFE</b>",
+        f"Всего открыто: <b>{completed}/{len(ACHIEVEMENTS)}</b>",
+        "━━━━━━━━━━━━━━",
+        f"<b>{category}</b>  <i>{category_done}/{len(category_items)} открыто</i>",
+        ""
+    ]
+    for item in category_items:
         done = item["id"] in claimed
         value = metrics.get(item["metric"], 0)
         progress = min(value, item["target"])
-        status = "✅" if done else f"▫️ {progress:,}/{item['target']:,}"
-        lines.append(f"\n{status} <b>{item['title']}</b> — {item['description']}\n   Награда: ${item['cash']:,} + {item['xp']} XP")
-    return "".join(lines)
+        status = "✅" if done else "🔒"
+        lines.append(
+            f"{status} <b>{item['title']}</b>\n"
+            f"{item['description']}\n"
+            f"Прогресс: <b>{progress:,} / {item['target']:,}</b>\n"
+            f"Награда: <b>${item['cash']:,}</b> + <b>{item['xp']} XP</b>"
+        )
+    lines.append(f"\n<i>Категория {category_index + 1} из {len(categories)}</i>")
+    return "\n\n".join(lines)
+
+
+def achievements_keyboard(category_index=0):
+    categories = achievement_categories()
+    rows = []
+    for i in range(0, len(categories), 2):
+        row = [InlineKeyboardButton(
+            text=("• " if j == category_index else "") + categories[j],
+            callback_data=f"achcat:{j}"
+        ) for j in range(i, min(i + 2, len(categories)))]
+        rows.append(row)
+    rows.append([InlineKeyboardButton(text="⬅️ В меню", callback_data="home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def keyboard():
@@ -389,10 +420,26 @@ async def menu(message: Message):
 async def show_achievements(call: CallbackQuery):
     # Check once more so achievements earned before opening the screen are credited.
     unlocked = check_achievements(call.from_user.id)
-    text = achievements_text(call.from_user.id) + achievement_notice(unlocked)
-    await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⬅️ В меню", callback_data="home")]
-    ]))
+    text = achievements_text(call.from_user.id, 0) + achievement_notice(unlocked)
+    await call.message.edit_text(text, reply_markup=achievements_keyboard(0))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("achcat:"))
+async def show_achievement_category(call: CallbackQuery):
+    try:
+        category_index = int(call.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        await call.answer("Не удалось открыть категорию", show_alert=True)
+        return
+    categories = achievement_categories()
+    if category_index < 0 or category_index >= len(categories):
+        await call.answer("Категория не найдена", show_alert=True)
+        return
+    await call.message.edit_text(
+        achievements_text(call.from_user.id, category_index),
+        reply_markup=achievements_keyboard(category_index)
+    )
     await call.answer()
 
 
