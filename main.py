@@ -591,6 +591,7 @@ def init_db():
         ipo_init_db(con)
         gov_init(con)
         solvency_init(con)
+        report_init(con)
 
         # Migrate existing kiosk owners into a retail company without deleting their legacy record.
         con.execute("""
@@ -3010,6 +3011,7 @@ async def ipo_market(call: CallbackQuery):
     with connect() as con:
         companies=con.execute("SELECT p.*,c.name FROM ipo_public p JOIN player_companies c USING(user_id) WHERE NOT EXISTS (SELECT 1 FROM ipo_solvency z WHERE z.company_id=p.user_id AND z.status='bankrupt') ORDER BY p.user_id LIMIT 30").fetchall()
     rows=[[InlineKeyboardButton(text=f"{c['name']} · ${c['price_cents']/100:.2f}",callback_data=f"ipo_view:{c['user_id']}")] for c in companies]
+    rows.append([InlineKeyboardButton(text='📊 Рейтинг компаний',callback_data='report_rank')])
     rows.append([InlineKeyboardButton(text='Архив банкротств',callback_data='solv_archive')])
     rows.append([InlineKeyboardButton(text='⬅️ Биржа',callback_data='exchange')])
     await call.message.edit_text('🏢 Компании игроков — фондовая биржа' if companies else 'Публичных компаний пока нет.',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
@@ -3030,6 +3032,7 @@ async def ipo_view(call: CallbackQuery):
     limit=c['available'] if not spo or time.time()>=spo['priority_until'] else (right['quota']-right['used'] if right else 0)
     rows=[[InlineKeyboardButton(text=f'Купить {q} акций',callback_data=f'ipo_buy:{uid}:{q}')] for q in (1,10,100,1000,10000) if q<=min(c['available'],limit)]
     rows.extend([[InlineKeyboardButton(text='Продать / снять заявку',callback_data=f'ipo_offer:{uid}')],[InlineKeyboardButton(text='Заявки продавцов',callback_data=f'ipo_orders:{uid}')],[InlineKeyboardButton(text='Мои дивиденды',callback_data=f'ipo_div:{uid}')]])
+    rows.append([InlineKeyboardButton(text='📊 Финансовые отчёты',callback_data=f'report_view:{uid}:1')])
     rows.append([InlineKeyboardButton(text='Финансовое состояние',callback_data=f'solv_view:{uid}')])
     rows.append([InlineKeyboardButton(text='🏛 Управление',callback_data=f'gov_view:{uid}')])
     rows.append([InlineKeyboardButton(text='⬅️ Компании',callback_data='ipo_market')])
@@ -3190,6 +3193,7 @@ def exchange_tick_once():
                 if solvency_closed(con,c['user_id']): continue
                 ipo_stage3_pay(con,c,int(time.time()))
                 ipo_update_quote(con,c,int(time.time()))
+                report_snapshot(con,c['user_id'],int(time.time()))
                 for proposal in con.execute("SELECT * FROM ipo_proposals WHERE company_id=%s AND status='open'",(c['user_id'],)).fetchall(): gov_finish(con,proposal,int(time.time()))
 
 
@@ -3398,6 +3402,73 @@ async def solv_archive(call: CallbackQuery):
         rows=con.execute("SELECT z.*,c.name FROM ipo_solvency z JOIN player_companies c ON c.user_id=z.company_id WHERE z.status='bankrupt' ORDER BY closed_at DESC LIMIT 15").fetchall()
     lines=['Архив банкротств']+[f"{html.escape(r['name'])}: активы ${r['assets']:,}, долги ${r['debt']:,}, выплаты ${r['distributed']:,}" for r in rows]
     await call.message.edit_text('\n'.join(lines),reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Назад',callback_data='ipo_market')]])); await call.answer()
+
+
+
+def report_init(con):
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_report_snapshots (
+        company_id BIGINT NOT NULL REFERENCES ipo_public(user_id), day_end BIGINT NOT NULL,
+        captured_at BIGINT NOT NULL, assets BIGINT NOT NULL, treasury BIGINT NOT NULL,
+        price_cents BIGINT NOT NULL, issued BIGINT NOT NULL, PRIMARY KEY(company_id,day_end))""")
+
+
+def report_snapshot(con,cid,now):
+    # First observation after midnight; never overwrite or fabricate missed days.
+    con.execute("""INSERT INTO ipo_report_snapshots
+        SELECT p.user_id,%s,%s,(SELECT COALESCE(SUM(purchase_cost),0) FROM company_branches WHERE user_id=p.user_id),
+        p.treasury,p.price_cents,p.issued FROM ipo_public p WHERE p.user_id=%s
+        ON CONFLICT DO NOTHING""",(dividend_boundary(now)-86400,now,cid))
+
+
+def report_period(con,cid,start,end):
+    d=con.execute("""SELECT COALESCE(SUM(revenue_seconds),0) AS r,COALESCE(SUM(expense_seconds),0) AS e,
+        COALESCE(SUM(observed_seconds),0) AS seconds FROM ipo_daily
+        WHERE user_id=%s AND day_end>%s AND day_end<=%s AND observed_seconds=86400""",(cid,start,end)).fetchone()
+    v=con.execute("SELECT COALESCE(SUM(gross),0) AS gross FROM ipo_dividends WHERE company_id=%s AND day_end>%s AND day_end<=%s",(cid,start,end)).fetchone()
+    return int(d['r']/3600),int(d['e']/3600),int(d['seconds'])//86400,int(v['gross'])
+
+
+@router.callback_query(F.data.startswith('report_view:'))
+async def report_view(call: CallbackQuery):
+    _,raw,period=call.data.split(':'); cid=int(raw); days=int(period)
+    if days not in (1,7,30): await call.answer('Недоступно'); return
+    now=int(time.time()); end=dividend_boundary(now)-86400; start=end-days*86400
+    with connect() as con:
+        c=con.execute('SELECT p.*,c.name FROM ipo_public p JOIN player_companies c USING(user_id) WHERE p.user_id=%s',(cid,)).fetchone()
+        if not c: await call.answer('Компания не найдена'); return
+        # Exclude the partial listing day and all private-company history.
+        first=dividend_boundary(c['listed_at'])
+        r,e,n,d=report_period(con,cid,max(start,first),end)
+        pr,pe,pn,pd=report_period(con,cid,max(start-days*86400,first),start)
+        snap=con.execute('SELECT * FROM ipo_report_snapshots WHERE company_id=%s AND day_end=%s',(cid,start)).fetchone()
+        assets=int(con.execute('SELECT COALESCE(SUM(purchase_cost),0) AS n FROM company_branches WHERE user_id=%s',(cid,)).fetchone()['n'])
+        closed=solvency_closed(con,cid)
+        cap=0 if closed else c['price_cents']*c['issued']/100
+        holders=con.execute("SELECT COUNT(*) AS n FROM ipo_holdings WHERE company_id=%s AND quantity>0",(cid,)).fetchone()['n']
+        m=con.execute('SELECT director FROM ipo_management WHERE company_id=%s',(cid,)).fetchone()
+        branches=con.execute('SELECT hourly_expense FROM company_branches WHERE user_id=%s ORDER BY id LIMIT 15',(cid,)).fetchall() if (m['director'] if m else cid)==call.from_user.id else None
+    lines=[f"📊 <b>{html.escape(c['name'])}</b>",f"Отчёт за {days} сут. (полных дней с данными: {n}/{days})",f"Выручка: ${r:,}",f"Расходы: ${e:,}",f"Операционная прибыль: ${r-e:,}",f"Дивиденды до налога: ${d:,}",f"Активы сейчас (цена приобретения): ${assets:,}",f"Бюджет сейчас: ${c['treasury']:,}",f"Задолженность по бюджету: ${max(0,-c['treasury']):,}",f"Капитализация сейчас: ${cap:,.2f}",f"Акционеров: {holders}"]
+    lines.append(f"Выплаты / текущая капитализация: {100*d/cap:.2f}%" if cap else 'Дивидендная доходность: нет данных')
+    if n==pn==days: lines.append(f"Изменение прибыли к предыдущему периоду: ${r-e-pr+pe:+,}")
+    else: lines.append('Сравнение прибыли: недостаточно полных дней')
+    if snap and not closed: lines.append(f"Изменение капитализации с начала периода: ${cap-snap['price_cents']*snap['issued']/100:+,.2f}")
+    else: lines.append('История капитализации: недостаточно данных')
+    if branches is not None:
+        lines.append('Расходы филиалов в час (до 15): '+', '.join(f"${b['hourly_expense']:,}" for b in branches))
+    rows=[[InlineKeyboardButton(text=label,callback_data=f'report_view:{cid}:{k}') for label,k in [('Сутки',1),('Неделя',7),('30 дней',30)]],[InlineKeyboardButton(text='Акционеры',callback_data=f'gov_view:{cid}')],[InlineKeyboardButton(text='Назад',callback_data='ipo_market')]]
+    await exchange_safe_edit(call,'\n'.join(lines),InlineKeyboardMarkup(inline_keyboard=rows)); await call.answer()
+
+
+@router.callback_query(F.data=='report_rank')
+async def report_rank(call: CallbackQuery):
+    with connect() as con:
+        rows=con.execute("""SELECT p.user_id,c.name,p.price_cents,p.issued FROM ipo_public p JOIN player_companies c USING(user_id)
+        WHERE NOT EXISTS (SELECT 1 FROM ipo_solvency z WHERE z.company_id=p.user_id AND z.status='bankrupt')
+        ORDER BY p.price_cents::numeric*p.issued DESC,p.user_id LIMIT 20""").fetchall()
+    lines=['🏆 Рейтинг по капитализации']+[f"{i}. {html.escape(r['name'])} — ${r['price_cents']*r['issued']/100:,.2f}" for i,r in enumerate(rows,1)]
+    buttons=[[InlineKeyboardButton(text=f"{i}. {r['name'][:40]}",callback_data=f"report_view:{r['user_id']}:7")] for i,r in enumerate(rows,1)]
+    buttons.append([InlineKeyboardButton(text='Назад',callback_data='ipo_market')])
+    await exchange_safe_edit(call,'\n'.join(lines),InlineKeyboardMarkup(inline_keyboard=buttons)); await call.answer()
 
 
 async def exchange_background_loop():
