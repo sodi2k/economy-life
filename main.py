@@ -1,17 +1,17 @@
 import os
 import time
 import logging
-import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 
+import psycopg
+from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, Update
-from aiogram.exceptions import TelegramBadRequest
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("economy-life")
@@ -19,63 +19,70 @@ log = logging.getLogger("economy-life")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").strip().rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
-DB_PATH = os.getenv("DB_PATH", "data/economy_life.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
 START_BALANCE = 5000
 WORK_COOLDOWN = 5 * 60
 DAILY_COOLDOWN = 24 * 60 * 60
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing. Add it in Render Environment Variables.")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is missing. Add your Neon PostgreSQL connection string in Render.")
 
-os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+# psycopg accepts postgresql:// URLs. Normalize the common postgres:// prefix.
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+
 bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 router = Router()
 dp.include_router(router)
 app = FastAPI(title="Economy Life Telegram Bot")
 
+
 def connect():
-    con = sqlite3.connect(DB_PATH, timeout=20)
-    con.row_factory = sqlite3.Row
-    return con
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=15)
+
 
 def init_db():
-    with closing(connect()) as con:
+    with connect() as con:
         con.execute("""
         CREATE TABLE IF NOT EXISTS players (
-            user_id INTEGER PRIMARY KEY,
+            user_id BIGINT PRIMARY KEY,
             username TEXT,
             first_name TEXT,
-            cash INTEGER NOT NULL DEFAULT 5000,
-            bank INTEGER NOT NULL DEFAULT 0,
-            xp INTEGER NOT NULL DEFAULT 0,
+            cash BIGINT NOT NULL DEFAULT 5000,
+            bank BIGINT NOT NULL DEFAULT 0,
+            xp BIGINT NOT NULL DEFAULT 0,
             level INTEGER NOT NULL DEFAULT 1,
-            last_work INTEGER NOT NULL DEFAULT 0,
-            last_daily INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL
+            last_work BIGINT NOT NULL DEFAULT 0,
+            last_daily BIGINT NOT NULL DEFAULT 0,
+            created_at BIGINT NOT NULL
         )""")
         con.execute("""
         CREATE TABLE IF NOT EXISTS businesses (
-            user_id INTEGER NOT NULL,
+            user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
             business_id TEXT NOT NULL,
-            bought_at INTEGER NOT NULL,
-            last_collect INTEGER NOT NULL,
+            bought_at BIGINT NOT NULL,
+            last_collect BIGINT NOT NULL,
             PRIMARY KEY (user_id, business_id)
         )""")
-        con.commit()
+
 
 def get_player(user):
-    with closing(connect()) as con:
-        row = con.execute("SELECT * FROM players WHERE user_id=?", (user.id,)).fetchone()
+    with connect() as con:
+        row = con.execute("SELECT * FROM players WHERE user_id=%s", (user.id,)).fetchone()
         if row is None:
             now = int(time.time())
             con.execute(
-                "INSERT INTO players(user_id, username, first_name, created_at) VALUES(?,?,?,?)",
+                """INSERT INTO players(user_id, username, first_name, created_at)
+                   VALUES(%s, %s, %s, %s) ON CONFLICT (user_id) DO NOTHING""",
                 (user.id, user.username or "", user.first_name or "Игрок", now)
             )
-            con.commit()
-            row = con.execute("SELECT * FROM players WHERE user_id=?", (user.id,)).fetchone()
+            row = con.execute("SELECT * FROM players WHERE user_id=%s", (user.id,)).fetchone()
         return dict(row)
+
 
 def update_player(user_id, **fields):
     if not fields:
@@ -84,10 +91,11 @@ def update_player(user_id, **fields):
     if not set(fields).issubset(allowed):
         raise ValueError("Invalid player field")
     keys = list(fields)
-    sql = ", ".join(f"{key}=?" for key in keys)
-    with closing(connect()) as con:
-        con.execute(f"UPDATE players SET {sql} WHERE user_id=?", [fields[k] for k in keys] + [user_id])
-        con.commit()
+    sql = ", ".join(f"{key}=%s" for key in keys)
+    values = [fields[k] for k in keys] + [user_id]
+    with connect() as con:
+        con.execute(f"UPDATE players SET {sql} WHERE user_id=%s", values)
+
 
 def keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -99,6 +107,7 @@ def keyboard():
         [InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")]
     ])
 
+
 def profile_text(p):
     return (
         f"👤 <b>{p['first_name']}</b>\n\n"
@@ -107,6 +116,7 @@ def profile_text(p):
         f"⭐ Уровень: <b>{p['level']}</b> (опыт: {p['xp']})\n"
         f"💰 Общий капитал: <b>${p['cash'] + p['bank']:,}</b>"
     )
+
 
 @router.message(CommandStart())
 async def start(message: Message):
@@ -118,16 +128,19 @@ async def start(message: Message):
         reply_markup=keyboard()
     )
 
+
 @router.message(Command("menu"))
 async def menu(message: Message):
     get_player(message.from_user)
     await message.answer("🏙️ <b>Главное меню Economy Life</b>", reply_markup=keyboard())
+
 
 @router.callback_query(F.data == "profile")
 async def profile(call: CallbackQuery):
     p = get_player(call.from_user)
     await call.message.edit_text(profile_text(p), reply_markup=keyboard())
     await call.answer()
+
 
 @router.callback_query(F.data == "work")
 async def work(call: CallbackQuery):
@@ -148,6 +161,7 @@ async def work(call: CallbackQuery):
     )
     await call.answer("Деньги зачислены!")
 
+
 @router.callback_query(F.data == "daily")
 async def daily(call: CallbackQuery):
     p = get_player(call.from_user)
@@ -161,6 +175,7 @@ async def daily(call: CallbackQuery):
     p = get_player(call.from_user)
     await call.message.edit_text(f"🎁 Ежедневная награда: <b>+${reward}</b>\n\n{profile_text(p)}", reply_markup=keyboard())
     await call.answer("Награда получена!")
+
 
 @router.callback_query(F.data == "bank")
 async def bank(call: CallbackQuery):
@@ -176,6 +191,7 @@ async def bank(call: CallbackQuery):
     )
     await call.answer()
 
+
 @router.callback_query(F.data == "deposit")
 async def deposit(call: CallbackQuery):
     p = get_player(call.from_user)
@@ -185,6 +201,7 @@ async def deposit(call: CallbackQuery):
     update_player(call.from_user.id, cash=p["cash"] - 500, bank=p["bank"] + 500)
     await call.message.edit_text(profile_text(get_player(call.from_user)), reply_markup=keyboard())
     await call.answer("$500 внесено в банк.")
+
 
 @router.callback_query(F.data == "withdraw")
 async def withdraw(call: CallbackQuery):
@@ -196,11 +213,12 @@ async def withdraw(call: CallbackQuery):
     await call.message.edit_text(profile_text(get_player(call.from_user)), reply_markup=keyboard())
     await call.answer("$500 снято.")
 
+
 @router.callback_query(F.data == "business")
 async def business(call: CallbackQuery):
     p = get_player(call.from_user)
-    with closing(connect()) as con:
-        owned = con.execute("SELECT COUNT(*) AS n FROM businesses WHERE user_id=?", (call.from_user.id,)).fetchone()["n"]
+    with connect() as con:
+        owned = con.execute("SELECT COUNT(*) AS n FROM businesses WHERE user_id=%s", (call.from_user.id,)).fetchone()["n"]
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🏪 Купить киоск — $3 000", callback_data="buy_kiosk")],
         [InlineKeyboardButton(text="💸 Забрать доход", callback_data="collect")],
@@ -213,30 +231,42 @@ async def business(call: CallbackQuery):
     )
     await call.answer()
 
+
 @router.callback_query(F.data == "buy_kiosk")
 async def buy_kiosk(call: CallbackQuery):
     p = get_player(call.from_user)
     if p["cash"] < 3000:
         await call.answer("Нужно $3 000 наличными.", show_alert=True)
         return
-    with closing(connect()) as con:
-        exists = con.execute("SELECT 1 FROM businesses WHERE user_id=? AND business_id='kiosk'", (call.from_user.id,)).fetchone()
+    with connect() as con:
+        exists = con.execute(
+            "SELECT 1 FROM businesses WHERE user_id=%s AND business_id='kiosk'",
+            (call.from_user.id,)
+        ).fetchone()
         if exists:
             await call.answer("У тебя уже есть киоск.", show_alert=True)
             return
         now = int(time.time())
-        con.execute("INSERT INTO businesses(user_id,business_id,bought_at,last_collect) VALUES(?,?,?,?)",
-                    (call.from_user.id, "kiosk", now, now))
-        con.execute("UPDATE players SET cash=cash-3000 WHERE user_id=?", (call.from_user.id,))
-        con.commit()
-    await call.message.edit_text("🏪 Ты купил киоск! Он приносит $100 в час.\n\n" + profile_text(get_player(call.from_user)), reply_markup=keyboard())
+        con.execute(
+            "INSERT INTO businesses(user_id,business_id,bought_at,last_collect) VALUES(%s,%s,%s,%s)",
+            (call.from_user.id, "kiosk", now, now)
+        )
+        con.execute("UPDATE players SET cash=cash-3000 WHERE user_id=%s", (call.from_user.id,))
+    await call.message.edit_text(
+        "🏪 Ты купил киоск! Он приносит $100 в час.\n\n" + profile_text(get_player(call.from_user)),
+        reply_markup=keyboard()
+    )
     await call.answer("Покупка успешна!")
+
 
 @router.callback_query(F.data == "collect")
 async def collect(call: CallbackQuery):
     now = int(time.time())
-    with closing(connect()) as con:
-        row = con.execute("SELECT * FROM businesses WHERE user_id=? AND business_id='kiosk'", (call.from_user.id,)).fetchone()
+    with connect() as con:
+        row = con.execute(
+            "SELECT * FROM businesses WHERE user_id=%s AND business_id='kiosk'",
+            (call.from_user.id,)
+        ).fetchone()
         if not row:
             await call.answer("Сначала купи киоск.", show_alert=True)
             return
@@ -245,11 +275,17 @@ async def collect(call: CallbackQuery):
         if reward <= 0:
             await call.answer("Доход пока не накопился. Загляни позже.", show_alert=True)
             return
-        con.execute("UPDATE businesses SET last_collect=? WHERE user_id=? AND business_id='kiosk'", (now, call.from_user.id))
-        con.execute("UPDATE players SET cash=cash+? WHERE user_id=?", (reward, call.from_user.id))
-        con.commit()
-    await call.message.edit_text(f"💸 Ты забрал <b>${reward}</b> дохода!\n\n" + profile_text(get_player(call.from_user)), reply_markup=keyboard())
+        con.execute(
+            "UPDATE businesses SET last_collect=%s WHERE user_id=%s AND business_id='kiosk'",
+            (now, call.from_user.id)
+        )
+        con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s", (reward, call.from_user.id))
+    await call.message.edit_text(
+        f"💸 Ты забрал <b>${reward}</b> дохода!\n\n" + profile_text(get_player(call.from_user)),
+        reply_markup=keyboard()
+    )
     await call.answer("Доход получен!")
+
 
 @router.callback_query(F.data == "help")
 async def help_cb(call: CallbackQuery):
@@ -264,14 +300,17 @@ async def help_cb(call: CallbackQuery):
     )
     await call.answer()
 
+
 @router.callback_query(F.data == "home")
 async def home(call: CallbackQuery):
     await call.message.edit_text("🏙️ <b>Главное меню Economy Life</b>", reply_markup=keyboard())
     await call.answer()
 
+
 @app.get("/")
 async def health():
-    return {"status": "ok", "service": "Economy Life"}
+    return {"status": "ok", "service": "Economy Life", "database": "postgresql"}
+
 
 @app.post("/telegram/webhook")
 async def telegram_webhook(request: Request):
@@ -288,18 +327,20 @@ async def telegram_webhook(request: Request):
         raise HTTPException(status_code=400, detail="Invalid update")
     return {"ok": True}
 
+
 @app.on_event("startup")
 async def startup():
     init_db()
+    log.info("Database initialized: PostgreSQL")
     if WEBHOOK_BASE_URL:
         webhook_url = f"{WEBHOOK_BASE_URL}/telegram/webhook"
         await bot.set_webhook(webhook_url, secret_token=WEBHOOK_SECRET or None, drop_pending_updates=True)
         log.info("Webhook configured: %s", webhook_url)
     else:
-        log.warning("WEBHOOK_BASE_URL is not set yet; add it in Render after the first deploy.")
+        log.warning("WEBHOOK_BASE_URL is not set; add it in Render Environment Variables.")
+
 
 @app.on_event("shutdown")
 async def shutdown():
-    # Do not delete the webhook when Render restarts or sleeps the service.
-    # Telegram should keep the webhook URL and retry pending updates later.
+    # Keep the Telegram webhook configured across Render restarts.
     await bot.session.close()
