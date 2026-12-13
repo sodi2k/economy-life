@@ -144,6 +144,19 @@ COMPANY_LEVELS = [
     {"name": "Холдинг", "min": 1050, "slots": 8},
     {"name": "Корпорация", "min": 4550, "slots": 20},
 ]
+# Prestige titles are separate from company development levels: changing these
+# thresholds must not alter branch slots or specialization-change prices.
+PRESTIGE_TITLES = [
+    {"name": "Начинающая компания", "min": 0},
+    {"name": "Известная компания", "min": 500},
+    {"name": "Уважаемая компания", "min": 1500},
+    {"name": "Крупный бизнес", "min": 3500},
+    {"name": "Национальная компания", "min": 7500},
+    {"name": "Национальный холдинг", "min": 15000},
+    {"name": "Международная корпорация", "min": 30000},
+    {"name": "Мировая корпорация", "min": 50000},
+    {"name": "Экономическая империя", "min": 100000},
+]
 COMPANY_CREATION_COST = 50000
 SPECIALIZATION_CHANGE_COSTS = [50000, 250000, 1250000, 5000000]
 
@@ -153,6 +166,17 @@ def company_level(prestige):
         if prestige >= item["min"]:
             level = i
     return level
+
+def prestige_title(prestige):
+    current = PRESTIGE_TITLES[0]
+    next_title = None
+    for item in PRESTIGE_TITLES:
+        if prestige >= item["min"]:
+            current = item
+        else:
+            next_title = item
+            break
+    return current, next_title
 
 def get_company(user_id):
     with connect() as con:
@@ -168,11 +192,13 @@ def company_dashboard(user_id):
     capital = company["total_invested"] + company["total_revenue"] - company["total_expenses"]
     net_total = company["total_revenue"] - company["total_expenses"]
     industry = INDUSTRIES.get(company["industry"], {}).get("title", "Неизвестная отрасль")
+    current_title, next_title = prestige_title(company["prestige"])
     lines = [
         f"🏢 <b>{html.escape(company['name'])}</b>",
         f"{COMPANY_LEVELS[level]['name']} · {industry}",
         "━━━━━━━━━━━━━━",
         f"⭐ Престиж: <b>{company['prestige']:,}</b>",
+        f"🏅 Титул: <b>{current_title['name']}</b>",
         f"🎖 Репутация: <b>{company['reputation']}/100</b>",
         f"🏬 Филиалы: <b>{len(branches)}/{COMPANY_LEVELS[level]['slots']}</b>",
         f"💎 Капитализация: <b>${max(0, capital):,}</b>",
@@ -188,9 +214,13 @@ def company_dashboard(user_id):
             lines.append(f"• {html.escape(b['branch_name'])} — ${net:,}/час чистыми")
     else:
         lines.append("Пока нет филиалов.")
+    if next_title:
+        lines.append(f"\n🏆 До титула «{next_title['name']}»: {next_title['min'] - company['prestige']:,} престижа")
+    else:
+        lines.append("\n👑 Достигнут высший титул престижа!")
     next_level = next((x for x in COMPANY_LEVELS if company["prestige"] < x["min"]), None)
     if next_level:
-        lines.append(f"\n🎯 До уровня «{next_level['name']}»: {next_level['min'] - company['prestige']:,} престижа")
+        lines.append(f"🎯 До уровня развития «{next_level['name']}»: {next_level['min'] - company['prestige']:,} престижа")
     return "\n".join(lines), branches, company, level
 
 def company_keyboard(user_id):
