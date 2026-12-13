@@ -3018,12 +3018,15 @@ async def ipo_view(call: CallbackQuery):
     with connect() as con:
         c=con.execute("SELECT p.*,c.name,q.open_cents FROM ipo_public p JOIN player_companies c USING(user_id) LEFT JOIN ipo_quotes q ON q.company_id=p.user_id WHERE p.user_id=%s",(uid,)).fetchone()
         h=con.execute("SELECT quantity FROM ipo_holdings WHERE company_id=%s AND user_id=%s",(uid,call.from_user.id)).fetchone()
+        spo=con.execute('SELECT * FROM ipo_spo WHERE company_id=%s AND remaining>0 ORDER BY id DESC LIMIT 1',(uid,)).fetchone()
+        right=con.execute('SELECT * FROM ipo_spo_rights WHERE spo_id=%s AND user_id=%s',(spo['id'],call.from_user.id)).fetchone() if spo else None
     if not c: await call.answer('Компания не найдена'); return
-    rows=[[InlineKeyboardButton(text=f'Купить {q} акций',callback_data=f'ipo_buy:{uid}:{q}')] for q in (1,10,100,1000,10000) if q<=c['available']]
+    limit=c['available'] if not spo or time.time()>=spo['priority_until'] else (right['quota']-right['used'] if right else 0)
+    rows=[[InlineKeyboardButton(text=f'Купить {q} акций',callback_data=f'ipo_buy:{uid}:{q}')] for q in (1,10,100,1000,10000) if q<=min(c['available'],limit)]
     rows.extend([[InlineKeyboardButton(text='Продать / снять заявку',callback_data=f'ipo_offer:{uid}')],[InlineKeyboardButton(text='Заявки продавцов',callback_data=f'ipo_orders:{uid}')],[InlineKeyboardButton(text='Мои дивиденды',callback_data=f'ipo_div:{uid}')]])
     rows.append([InlineKeyboardButton(text='🏛 Управление',callback_data=f'gov_view:{uid}')])
     rows.append([InlineKeyboardButton(text='⬅️ Компании',callback_data='ipo_market')])
-    await call.message.edit_text(f"🏢 <b>{html.escape(c['name'])}</b>\nЦена: ${c['price_cents']/100:.2f}\nЗа сутки: {(c['price_cents']/ (c['open_cents'] or c['price_cents'])-1)*100:+.2f}%\nКапитализация: ${c['price_cents']*c['issued']/100:,.2f}\nСвободно: {c['available']:,}\nВаши акции: {h['quantity'] if h else 0:,}\nБюджет: ${c['treasury']:,}\nВторичная торговля: заявки игроков.",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.message.edit_text(f"🏢 <b>{html.escape(c['name'])}</b>\nЦена: ${c['price_cents']/100:.2f}\nЗа сутки: {(c['price_cents']/ (c['open_cents'] or c['price_cents'])-1)*100:+.2f}%\nКапитализация: ${c['price_cents']*c['issued']/100:,.2f}\nСвободно: {c['available']:,}\nВаши акции: {h['quantity'] if h else 0:,}\nБюджет: ${c['treasury']:,}\nВторичная торговля: заявки игроков.\n"+(f"SPO: цена ${spo['price_cents']/100:.2f}, остаток {spo['remaining']:,}, доступно вам {limit:,}" if spo else ""),reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
 
 
@@ -3036,11 +3039,21 @@ async def ipo_buy(call: CallbackQuery):
         c=con.execute("SELECT * FROM ipo_public WHERE user_id=%s FOR UPDATE",(cid,)).fetchone()
         if not c or c['available']<qty: await call.answer('Недостаточно акций',show_alert=True); return
         ipo_record(con,cid,int(time.time())); ipo_collect_public(con,cid,int(time.time())); ipo_stage3_pay(con,ipo_public_row(con,cid),int(time.time()))
-        amount=(c['price_cents']*qty+99)//100; fee=(amount+99)//100
+        now=int(time.time())
+        spo=con.execute('SELECT * FROM ipo_spo WHERE company_id=%s AND remaining>0 ORDER BY id DESC LIMIT 1 FOR UPDATE',(cid,)).fetchone()
+        if spo and now<spo['priority_until']:
+            right=con.execute('SELECT * FROM ipo_spo_rights WHERE spo_id=%s AND user_id=%s',(spo['id'],uid)).fetchone()
+            if not right or qty>right['quota']-right['used']:
+                await call.answer('Период преимущественной покупки: недостаточно доступных прав.',show_alert=True); return
+        amount=((spo['price_cents'] if spo else c['price_cents'])*qty+99)//100; fee=(amount+99)//100
+        emission_fee=((spo['proceeds']+amount)*2//100-spo['proceeds']*2//100) if spo else 0
         p=con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE",(uid,)).fetchone()
         if not p or p['cash']<amount+fee: await call.answer('Недостаточно наличных',show_alert=True); return
         con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s",(amount+fee,uid))
-        con.execute("UPDATE ipo_public SET available=available-%s,treasury=treasury+%s WHERE user_id=%s",(qty,amount,cid))
+        con.execute("UPDATE ipo_public SET available=available-%s,treasury=treasury+%s WHERE user_id=%s",(qty,amount-emission_fee,cid))
+        if spo:
+            con.execute('UPDATE ipo_spo SET remaining=remaining-%s,proceeds=proceeds+%s WHERE id=%s',(qty,amount,spo['id']))
+            if now<spo['priority_until']: con.execute('UPDATE ipo_spo_rights SET used=used+%s WHERE spo_id=%s AND user_id=%s',(qty,spo['id'],uid))
         con.execute("INSERT INTO ipo_holdings VALUES(%s,%s,%s) ON CONFLICT(company_id,user_id) DO UPDATE SET quantity=ipo_holdings.quantity+EXCLUDED.quantity",(cid,uid,qty))
         con.execute("INSERT INTO ipo_primary_trades(company_id,user_id,quantity,amount,created_at) VALUES(%s,%s,%s,%s,%s)",(cid,uid,qty,amount,int(time.time())))
         con.execute("INSERT INTO ipo_lots(company_id,user_id,quantity,cost,acquired_at) VALUES(%s,%s,%s,%s,%s)",(cid,uid,qty,amount+fee,int(time.time())))
@@ -3167,6 +3180,7 @@ def exchange_tick_once():
             if c:
                 ipo_stage3_pay(con,c,int(time.time()))
                 ipo_update_quote(con,c,int(time.time()))
+                for proposal in con.execute("SELECT * FROM ipo_proposals WHERE company_id=%s AND status='open'",(c['user_id'],)).fetchall(): gov_finish(con,proposal,int(time.time()))
 
 
 
@@ -3175,6 +3189,24 @@ def gov_init(con):
     con.execute('INSERT INTO ipo_management SELECT user_id,user_id FROM ipo_public ON CONFLICT DO NOTHING')
     con.execute('''CREATE TABLE IF NOT EXISTS ipo_proposals (id BIGSERIAL PRIMARY KEY, company_id BIGINT REFERENCES ipo_public(user_id), author BIGINT NOT NULL, kind TEXT NOT NULL, target BIGINT, issued BIGINT NOT NULL, deadline BIGINT NOT NULL, status TEXT NOT NULL DEFAULT 'open')''')
     con.execute('''CREATE TABLE IF NOT EXISTS ipo_ballots (proposal_id BIGINT REFERENCES ipo_proposals(id), user_id BIGINT NOT NULL, weight BIGINT NOT NULL, choice BOOLEAN, PRIMARY KEY(proposal_id,user_id))''')
+
+
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_spo (id BIGSERIAL PRIMARY KEY, proposal_id BIGINT UNIQUE REFERENCES ipo_proposals(id), company_id BIGINT REFERENCES ipo_public(user_id), quantity BIGINT NOT NULL, remaining BIGINT NOT NULL, price_cents BIGINT NOT NULL, opened BIGINT NOT NULL, priority_until BIGINT NOT NULL, proceeds BIGINT NOT NULL DEFAULT 0)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_spo_rights (spo_id BIGINT REFERENCES ipo_spo(id), user_id BIGINT NOT NULL, quota BIGINT NOT NULL, used BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(spo_id,user_id))""")
+
+
+def spo_execute(con,p,now):
+    cid=p['company_id']; c=ipo_public_row(con,cid)
+    last=con.execute('SELECT * FROM ipo_spo WHERE company_id=%s ORDER BY id DESC LIMIT 1',(cid,)).fetchone()
+    if not c or now-c['listed_at']<14*86400 or (last and (last['remaining'] or now-last['opened']<14*86400)) or c['available']:
+        return False
+    q=c['issued']//5
+    if q<=0: return False
+    ipo_record(con,cid,now); ipo_collect_public(con,cid,now); ipo_stage3_pay(con,ipo_public_row(con,cid),now)
+    sid=con.execute('INSERT INTO ipo_spo(proposal_id,company_id,quantity,remaining,price_cents,opened,priority_until) VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING id',(p['id'],cid,q,q,c['price_cents'],now,now+86400)).fetchone()['id']
+    con.execute('INSERT INTO ipo_spo_rights(spo_id,user_id,quota) SELECT %s,user_id,quantity*%s/%s FROM ipo_holdings WHERE company_id=%s AND quantity>0',(sid,q,c['issued'],cid))
+    con.execute('UPDATE ipo_public SET issued=issued+%s,available=available+%s WHERE user_id=%s',(q,q,cid))
+    return True
 
 
 def gov_weight(con,cid,uid):
@@ -3191,6 +3223,8 @@ def gov_finish(con,p,now):
         if passed and p['kind'] in ('appoint','dismiss'):
             con.execute('UPDATE ipo_management SET director=%s WHERE company_id=%s',(p['target'] if p['kind']=='appoint' else None,p['company_id']))
             status='executed'
+        if passed and p['kind']=='spo':
+            status='executed' if spo_execute(con,p,now) else 'execution_failed'
         con.execute('UPDATE ipo_proposals SET status=%s WHERE id=%s',(status,p['id']))
 
 
@@ -3229,6 +3263,10 @@ async def gov_new(call: CallbackQuery):
         if not c or gov_weight(con,cid,uid)*100<c['issued']*(10 if k=='meeting' else 5): await call.answer('Недостаточно акций'); return
         for p in con.execute("SELECT * FROM ipo_proposals WHERE company_id=%s AND status='open'",(cid,)).fetchall(): gov_finish(con,p,now)
         if con.execute("SELECT id FROM ipo_proposals WHERE company_id=%s AND status='open'",(cid,)).fetchone(): await call.answer('Уже есть открытое голосование'); return
+        if k=='spo':
+            last=con.execute('SELECT * FROM ipo_spo WHERE company_id=%s ORDER BY id DESC LIMIT 1',(cid,)).fetchone()
+            if now-c['listed_at']<14*86400 or c['available'] or (last and (last['remaining'] or now-last['opened']<14*86400)):
+                await call.answer('SPO пока недоступно: 14 дней и завершение предыдущего размещения.',show_alert=True); return
         pid=con.execute('INSERT INTO ipo_proposals(company_id,author,kind,target,issued,deadline) VALUES(%s,%s,%s,%s,%s,%s) RETURNING id',(cid,uid,k,uid if k=='appoint' else None,c['issued'],now+86400)).fetchone()['id']
         con.execute('INSERT INTO ipo_ballots(proposal_id,user_id,weight) SELECT %s,user_id,quantity FROM ipo_holdings WHERE company_id=%s AND quantity>0',(pid,cid))
     await call.message.edit_text('Голосование открыто на 24 часа. Вес голосов зафиксирован.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Голосование',callback_data=f'gov_poll:{pid}')]])); await call.answer()
@@ -3245,7 +3283,7 @@ async def gov_poll(call: CallbackQuery):
     counts={r['choice']:r['n'] for r in totals}; rows=[]
     if p['status']=='open' and ballot and ballot['choice'] is None: rows.append([InlineKeyboardButton(text='За',callback_data=f'gov_vote:{pid}:1'),InlineKeyboardButton(text='Против',callback_data=f'gov_vote:{pid}:0')])
     rows.append([InlineKeyboardButton(text='Назад',callback_data=f'gov_view:{p["company_id"]}')])
-    await call.message.edit_text(f'{GOV_KINDS[p["kind"]]}\nСтатус: {p["status"]}\nЗа: {counts.get(True,0):,}\nПротив: {counts.get(False,0):,}\nВсего выпущено: {p["issued"]:,}\nСтратегические решения пока только фиксируются.',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)); await call.answer()
+    await call.message.edit_text(f'{GOV_KINDS[p["kind"]]}\nСтатус: {p["status"]}\nЗа: {counts.get(True,0):,}\nПротив: {counts.get(False,0):,}\nВсего выпущено: {p["issued"]:,}\nSPO исполняется автоматически; остальные стратегические решения пока только фиксируются.',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)); await call.answer()
 
 @router.callback_query(F.data.startswith('gov_vote:'))
 async def gov_vote(call: CallbackQuery):
