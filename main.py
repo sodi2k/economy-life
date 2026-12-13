@@ -1146,7 +1146,7 @@ CRYPTO_COINS = {
 
 # Mining devices: power is a multiplier of the selected coin's base hourly yield.
 CRYPTO_RIGS = {
-    "starter": {"name": "HomeHash Mini", "price": 8000, "power": Decimal("1.0"), "description": "Тихий домашний аппарат"},
+    "starter": {"name": "HomeHash Mini", "price": 10000, "power": Decimal("1.0"), "description": "Тихий домашний аппарат"},
     "basic": {"name": "HashBox S1", "price": 25000, "power": Decimal("1.5"), "description": "Начальный ASIC"},
     "standard": {"name": "BitForge M3", "price": 75000, "power": Decimal("5"), "description": "Производительная установка"},
     "pro": {"name": "Cryptex X7", "price": 200000, "power": Decimal("15"), "description": "Профессиональный майнер"},
@@ -1156,10 +1156,31 @@ CRYPTO_RIGS = {
 
 def crypto_rig_power(con, user_id):
     rows = con.execute("SELECT rig_id, quantity FROM crypto_rigs WHERE user_id=%s", (user_id,)).fetchall()
-    return sum((CRYPTO_RIGS.get(r["rig_id"], {}).get("power", Decimal("0")) * int(r["quantity"]) for r in rows), Decimal("0")) or Decimal("1")
+    return sum((CRYPTO_RIGS.get(r["rig_id"], {}).get("power", Decimal("0")) * int(r["quantity"]) for r in rows), Decimal("0"))
 
 def crypto_price(coin_id):
     return Decimal(str(CRYPTO_COINS[coin_id]["price"]))
+
+
+def crypto_settle_pending(con, user_id, miner, now):
+    """Settle mining accrued under the old settings before changing equipment/settings."""
+    elapsed = min(max(0, now - int(miner["last_claim"])), 86400)
+    coin_id = miner["coin_id"]
+    power = crypto_rig_power(con, user_id)
+    reward = (CRYPTO_COINS[coin_id]["mine_hour"] * Decimal(int(miner["level"]))
+              * power * Decimal(elapsed) / Decimal(3600))
+    if reward > 0:
+        con.execute(
+            "INSERT INTO crypto_wallets(user_id,coin_id,amount) VALUES(%s,%s,%s) "
+            "ON CONFLICT(user_id,coin_id) DO UPDATE SET amount=crypto_wallets.amount+EXCLUDED.amount",
+            (user_id, coin_id, reward),
+        )
+        con.execute(
+            "INSERT INTO crypto_transactions(user_id,coin_id,kind,amount,usd_value,created_at) VALUES(%s,%s,'mining',%s,%s,%s)",
+            (user_id, coin_id, reward, int(reward * crypto_price(coin_id)), now),
+        )
+    con.execute("UPDATE crypto_miners SET last_claim=%s WHERE user_id=%s", (now, user_id))
+    return reward, coin_id
 
 def crypto_main_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -1261,7 +1282,6 @@ async def crypto_mining(call: CallbackQuery, acknowledge=True):
         if not miner:
             con.execute("INSERT INTO crypto_miners(user_id,coin_id,level,last_claim) VALUES(%s,'btc',1,%s)",(call.from_user.id,now))
             miner={"coin_id":"btc","level":1,"last_claim":now}
-        con.execute("INSERT INTO crypto_rigs(user_id,rig_id,quantity) VALUES(%s,'starter',1) ON CONFLICT(user_id,rig_id) DO NOTHING",(call.from_user.id,))
         power=crypto_rig_power(con,call.from_user.id)
     coin=CRYPTO_COINS[miner["coin_id"]]; left=max(0,now-miner["last_claim"]); accrued=min(left,86400)
     speed=coin["mine_hour"]*Decimal(miner["level"])*power
@@ -1303,10 +1323,10 @@ async def crypto_rig_buy(call: CallbackQuery):
         player=con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE",(call.from_user.id,)).fetchone()
         if not miner:
             await call.answer("Сначала открой майнинг.",show_alert=True); return
-        if now-miner["last_claim"]>0:
-            await call.answer("Сначала забери накопленную добычу, затем покупай оборудование.",show_alert=True); return
         if not player or int(player["cash"])<cost:
             await call.answer(f"Недостаточно наличных. Нужно ${cost:,}.",show_alert=True); return
+        # Auto-collect under the old rig power, then apply the newly purchased rig.
+        crypto_settle_pending(con, call.from_user.id, miner, now)
         con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s",(cost,call.from_user.id))
         con.execute("INSERT INTO crypto_rigs(user_id,rig_id,quantity) VALUES(%s,%s,1) ON CONFLICT(user_id,rig_id) DO UPDATE SET quantity=crypto_rigs.quantity+1",(call.from_user.id,rig_id))
     await call.answer(f"Куплен {rig['name']}!")
@@ -1319,8 +1339,8 @@ async def crypto_mine_coin(call: CallbackQuery):
     now=int(time.time())
     with connect() as con:
         current=con.execute("SELECT * FROM crypto_miners WHERE user_id=%s FOR UPDATE",(call.from_user.id,)).fetchone()
-        if current and now-current['last_claim']>0:
-            await call.answer("Сначала забери накопленную добычу, затем переключай монету.",show_alert=True); return
+        if current:
+            crypto_settle_pending(con, call.from_user.id, current, now)
         con.execute("INSERT INTO crypto_miners(user_id,coin_id,level,last_claim) VALUES(%s,%s,1,%s) ON CONFLICT(user_id) DO UPDATE SET coin_id=EXCLUDED.coin_id,last_claim=EXCLUDED.last_claim",(call.from_user.id,coin_id,now))
     await crypto_mining(call)
 
@@ -1349,12 +1369,12 @@ async def crypto_mine_upgrade(call: CallbackQuery):
         if not miner:
             await call.answer("Сначала открой майнинг.",show_alert=True); return
         cost=15000*int(miner['level'])
-        if int(time.time())-miner['last_claim']>0:
-            await call.answer("Сначала забери накопленную добычу, затем улучшай ферму.",show_alert=True); return
-        if not player or player['cash']<cost:
-            await call.answer(f"Нужно ${cost:,} наличными.",show_alert=True); return
         if miner['level']>=10:
             await call.answer("Ферма уже максимального 10 уровня.",show_alert=True); return
+        if not player or player['cash']<cost:
+            await call.answer(f"Нужно ${cost:,} наличными.",show_alert=True); return
+        # Auto-collect using the previous level before increasing it.
+        crypto_settle_pending(con, call.from_user.id, miner, int(time.time()))
         con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s",(cost,call.from_user.id))
         con.execute("UPDATE crypto_miners SET level=level+1 WHERE user_id=%s",(call.from_user.id,))
     await call.answer(f"Ферма улучшена до {miner['level']+1} уровня!")
