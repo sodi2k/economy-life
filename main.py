@@ -25,8 +25,34 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 START_BALANCE = 5000
-WORK_COOLDOWN = 5 * 60
 DAILY_COOLDOWN = 24 * 60 * 60
+
+JOB_TIERS = {
+    "starter": {"title": "🟢 Начальный уровень", "cooldown": 3 * 60, "jobs": {
+        "courier": {"title": "📦 Курьер", "reward": 250, "xp": 5, "required_xp": 0},
+        "cleaner": {"title": "🧹 Уборщик", "reward": 280, "xp": 10, "required_xp": 100},
+        "loader": {"title": "🏗️ Грузчик", "reward": 350, "xp": 15, "required_xp": 250},
+        "seller": {"title": "🛒 Продавец", "reward": 400, "xp": 20, "required_xp": 450},
+    }},
+    "middle": {"title": "🔵 Средний уровень", "cooldown": 5 * 60, "jobs": {
+        "driver": {"title": "🚕 Водитель", "reward": 600, "xp": 25, "required_xp": 700},
+        "mechanic": {"title": "🔧 Механик", "reward": 700, "xp": 30, "required_xp": 1100},
+        "chef": {"title": "👨‍🍳 Повар", "reward": 800, "xp": 35, "required_xp": 1600},
+        "programmer": {"title": "💻 Программист", "reward": 1000, "xp": 40, "required_xp": 2200},
+    }},
+    "premium": {"title": "🟣 Премиум", "cooldown": 15 * 60, "jobs": {
+        "banker": {"title": "🏦 Банкир", "reward": 1500, "xp": 50, "required_xp": 3000},
+        "judge": {"title": "⚖️ Судья", "reward": 1800, "xp": 55, "required_xp": 4000},
+        "director": {"title": "🏢 Директор компании", "reward": 2000, "xp": 60, "required_xp": 5200},
+        "minister": {"title": "💼 Министр", "reward": 2500, "xp": 65, "required_xp": 6600},
+    }},
+    "elite": {"title": "👑 Элитный уровень", "cooldown": 30 * 60, "jobs": {
+        "president": {"title": "🏛️ Президент", "reward": 5000, "xp": 80, "required_xp": 8400},
+        "emperor": {"title": "👑 Император", "reward": 8000, "xp": 90, "required_xp": 10800},
+        "world_leader": {"title": "🌍 Глава мира", "reward": 15000, "xp": 100, "required_xp": 14000},
+    }},
+}
+TIER_LAST_WORK_COLUMNS = {"starter": "last_work_starter", "middle": "last_work_middle", "premium": "last_work_premium", "elite": "last_work_elite"}
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing. Add it in Render Environment Variables.")
@@ -69,6 +95,9 @@ def init_db():
         )""")
         # Safe schema migration: adds a nullable game name to existing player records.
         con.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS game_name TEXT")
+        # Separate cooldown clocks by career tier; preserve all existing player data.
+        for column in TIER_LAST_WORK_COLUMNS.values():
+            con.execute(f"ALTER TABLE players ADD COLUMN IF NOT EXISTS {column} BIGINT NOT NULL DEFAULT 0")
         con.execute("""
         CREATE TABLE IF NOT EXISTS businesses (
             user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
@@ -96,7 +125,7 @@ def get_player(user):
 def update_player(user_id, **fields):
     if not fields:
         return
-    allowed = {"cash", "bank", "xp", "level", "last_work", "last_daily", "username", "first_name", "game_name"}
+    allowed = {"cash", "bank", "xp", "level", "last_work", "last_daily", "username", "first_name", "game_name", "last_work_starter", "last_work_middle", "last_work_premium", "last_work_elite"}
     if not set(fields).issubset(allowed):
         raise ValueError("Invalid player field")
     keys = list(fields)
@@ -193,21 +222,80 @@ async def profile(call: CallbackQuery):
 @router.callback_query(F.data == "work")
 async def work(call: CallbackQuery):
     p = get_player(call.from_user)
-    now = int(time.time())
-    wait = WORK_COOLDOWN - (now - p["last_work"])
-    if wait > 0:
-        await call.answer(f"Подожди ещё {wait // 60} мин. {wait % 60} сек.", show_alert=True)
+    rows = []
+    for tier_id, tier in JOB_TIERS.items():
+        first_job = next(iter(tier["jobs"].values()))
+        tier_open = p["xp"] >= first_job["required_xp"]
+        status = "✅ Доступен" if tier_open else f"🔒 с {first_job['required_xp']:,} XP"
+        rows.append([InlineKeyboardButton(text=f"{tier['title']} — {status}", callback_data=f"jobs_tier:{tier_id}")])
+    rows.append([InlineKeyboardButton(text="⬅️ В меню", callback_data="home")])
+    await call.message.edit_text(f"💼 <b>Центр занятости</b>\nТвой опыт: <b>{p['xp']:,} XP</b>\nВыбери категорию. Для каждой работы требуется отдельный порог опыта.", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
+
+
+@router.callback_query(F.data == "jobs_locked")
+async def jobs_locked(call: CallbackQuery):
+    await call.answer("Пока недостаточно опыта для этой категории.", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("jobs_tier:"))
+async def show_job_tier(call: CallbackQuery):
+    tier_id = call.data.split(":", 1)[1]
+    tier = JOB_TIERS.get(tier_id)
+    if tier is None:
+        await call.answer("Категория не найдена.", show_alert=True)
         return
-    reward = 350
-    xp = p["xp"] + 25
-    level = max(1, xp // 250 + 1)
-    update_player(call.from_user.id, cash=p["cash"] + reward, xp=xp, level=level, last_work=now)
     p = get_player(call.from_user)
-    await call.message.edit_text(
-        f"💼 <b>Рабочая смена завершена!</b>\nТы заработал <b>${reward}</b> и получил 25 XP.\n\n{profile_text(p)}",
-        reply_markup=keyboard()
-    )
-    await call.answer("Деньги зачислены!")
+    rows = []
+    for job_id, job in tier["jobs"].items():
+        if p["xp"] >= job["required_xp"]:
+            label = f"{job['title']} — ${job['reward']:,} (+{job['xp']} XP)"
+            callback = f"job:{tier_id}:{job_id}"
+        else:
+            label = f"🔒 {job['title']} — нужно {job['required_xp']:,} XP"
+            callback = f"job_locked:{job['required_xp']}"
+        rows.append([InlineKeyboardButton(text=label, callback_data=callback)])
+    rows.append([InlineKeyboardButton(text="⬅️ К категориям", callback_data="work")])
+    await call.message.edit_text(f"<b>{tier['title']}</b>\nТвой опыт: <b>{p['xp']:,} XP</b>\nПерерыв между сменами: <b>{tier['cooldown'] // 60} мин.</b>\nВыбери доступную профессию:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("job_locked:"))
+async def job_locked(call: CallbackQuery):
+    required = int(call.data.split(":", 1)[1])
+    p = get_player(call.from_user)
+    await call.answer(f"Нужно ещё {max(0, required - p['xp']):,} XP для этой работы.", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("job:"))
+async def take_job(call: CallbackQuery):
+    parts = call.data.split(":")
+    if len(parts) != 3:
+        await call.answer("Некорректная профессия.", show_alert=True)
+        return
+    tier_id, job_id = parts[1], parts[2]
+    tier = JOB_TIERS.get(tier_id)
+    job = tier["jobs"].get(job_id) if tier else None
+    if job is None:
+        await call.answer("Эта профессия не найдена.", show_alert=True)
+        return
+    p = get_player(call.from_user)
+    if p["xp"] < job["required_xp"]:
+        await call.answer(f"Нужно ещё {job['required_xp'] - p['xp']:,} XP для этой работы.", show_alert=True)
+        return
+    now = int(time.time())
+    last_work_column = TIER_LAST_WORK_COLUMNS[tier_id]
+    wait = tier["cooldown"] - (now - p[last_work_column])
+    if wait > 0:
+        await call.answer(f"До следующей смены этой категории: {wait // 60} мин. {wait % 60} сек.", show_alert=True)
+        return
+    reward, gained_xp = job["reward"], job["xp"]
+    xp = p["xp"] + gained_xp
+    level = max(1, xp // 250 + 1)
+    update_player(call.from_user.id, cash=p["cash"] + reward, xp=xp, level=level, last_work=now, **{last_work_column: now})
+    p = get_player(call.from_user)
+    await call.message.edit_text(f"{job['title']}\n✅ Смена завершена!\nЗаработок: <b>${reward:,}</b>\nПолучено опыта: <b>+{gained_xp} XP</b>\nОбщий опыт: <b>{xp:,} XP</b>\n\n{profile_text(p)}", reply_markup=keyboard())
+    await call.answer("Зарплата зачислена!")
 
 
 @router.callback_query(F.data == "daily")
@@ -339,7 +427,8 @@ async def collect(call: CallbackQuery):
 async def help_cb(call: CallbackQuery):
     await call.message.edit_text(
         "ℹ️ <b>Как играть</b>\n"
-        "• Работа приносит $350 раз в 5 минут.\n"
+        "• Работа приносит деньги и опыт. Перерыв зависит от категории: 3, 5, 15 или 30 минут.\n"
+        "• Новые профессии открываются за накопленный опыт.\n"
         "• Ежедневная награда — $750 раз в 24 часа.\n"
         "• Деньги можно хранить в банке.\n"
         "• Киоск стоит $3 000 и приносит $100 в час.\n"
