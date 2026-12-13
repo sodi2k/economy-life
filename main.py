@@ -54,6 +54,38 @@ JOB_TIERS = {
 }
 TIER_LAST_WORK_COLUMNS = {"starter": "last_work_starter", "middle": "last_work_middle", "premium": "last_work_premium", "elite": "last_work_elite"}
 
+ACHIEVEMENTS = [
+    # Работа — 7
+    {"id":"first_shift","category":"💼 Работа","title":"Первый шаг","description":"Отработать 1 смену","metric":"work_shifts","target":1,"cash":250,"xp":10},
+    {"id":"shifts_10","category":"💼 Работа","title":"Вошёл в ритм","description":"Отработать 10 смен","metric":"work_shifts","target":10,"cash":750,"xp":25},
+    {"id":"shifts_50","category":"💼 Работа","title":"Опытный работник","description":"Отработать 50 смен","metric":"work_shifts","target":50,"cash":2500,"xp":75},
+    {"id":"shifts_100","category":"💼 Работа","title":"Мастер своего дела","description":"Отработать 100 смен","metric":"work_shifts","target":100,"cash":5000,"xp":150},
+    {"id":"work_10k","category":"💼 Работа","title":"Первая зарплатная цель","description":"Заработать на работе $10 000","metric":"work_earnings","target":10000,"cash":1000,"xp":30},
+    {"id":"work_100k","category":"💼 Работа","title":"Профессионал","description":"Заработать на работе $100 000","metric":"work_earnings","target":100000,"cash":5000,"xp":100},
+    {"id":"work_500k","category":"💼 Работа","title":"Карьерная легенда","description":"Заработать на работе $500 000","metric":"work_earnings","target":500000,"cash":15000,"xp":250},
+    # Опыт — 4
+    {"id":"xp_100","category":"⭐ Развитие","title":"Новичок","description":"Набрать 100 XP","metric":"xp","target":100,"cash":500,"xp":10},
+    {"id":"xp_1000","category":"⭐ Развитие","title":"На верном пути","description":"Набрать 1 000 XP","metric":"xp","target":1000,"cash":1500,"xp":35},
+    {"id":"xp_5000","category":"⭐ Развитие","title":"Ветеран","description":"Набрать 5 000 XP","metric":"xp","target":5000,"cash":5000,"xp":100},
+    {"id":"xp_14000","category":"⭐ Развитие","title":"Вершина карьеры","description":"Набрать 14 000 XP","metric":"xp","target":14000,"cash":20000,"xp":300},
+    # Финансы — 8
+    {"id":"capital_10k","category":"💰 Финансы","title":"Первый капитал","description":"Иметь $10 000 общего капитала","metric":"capital","target":10000,"cash":500,"xp":10},
+    {"id":"capital_50k","category":"💰 Финансы","title":"Крепкий фундамент","description":"Иметь $50 000 общего капитала","metric":"capital","target":50000,"cash":1500,"xp":30},
+    {"id":"capital_100k","category":"💰 Финансы","title":"Состоятельный игрок","description":"Иметь $100 000 общего капитала","metric":"capital","target":100000,"cash":4000,"xp":75},
+    {"id":"capital_500k","category":"💰 Финансы","title":"Большой капитал","description":"Иметь $500 000 общего капитала","metric":"capital","target":500000,"cash":12000,"xp":175},
+    {"id":"capital_1m","category":"💰 Финансы","title":"Миллионер","description":"Иметь $1 000 000 общего капитала","metric":"capital","target":1000000,"cash":30000,"xp":350},
+    {"id":"deposit_5k","category":"💰 Финансы","title":"Первый вклад","description":"Внести в банк суммарно $5 000","metric":"bank_deposited","target":5000,"cash":750,"xp":20},
+    {"id":"deposit_50k","category":"💰 Финансы","title":"Надёжный вкладчик","description":"Внести в банк суммарно $50 000","metric":"bank_deposited","target":50000,"cash":3000,"xp":60},
+    {"id":"deposit_250k","category":"💰 Финансы","title":"Банковский стратег","description":"Внести в банк суммарно $250 000","metric":"bank_deposited","target":250000,"cash":10000,"xp":150},
+    # Ежедневные награды — 3
+    {"id":"daily_1","category":"🎁 Активность","title":"Первый бонус","description":"Получить 1 ежедневную награду","metric":"daily_claims","target":1,"cash":250,"xp":10},
+    {"id":"daily_7","category":"🎁 Активность","title":"Постоянство","description":"Получить 7 ежедневных наград","metric":"daily_claims","target":7,"cash":1500,"xp":35},
+    {"id":"daily_30","category":"🎁 Активность","title":"Всегда на связи","description":"Получить 30 ежедневных наград","metric":"daily_claims","target":30,"cash":5000,"xp":100},
+    # Бизнес — 2
+    {"id":"kiosk_owner","category":"🏢 Бизнес","title":"Первое дело","description":"Купить свой первый киоск","metric":"kiosk_owned","target":1,"cash":1000,"xp":25},
+    {"id":"business_10k","category":"🏢 Бизнес","title":"Доходное предприятие","description":"Получить $10 000 дохода от бизнеса","metric":"business_income","target":10000,"cash":5000,"xp":100},
+]
+
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing. Add it in Render Environment Variables.")
 if not DATABASE_URL:
@@ -102,6 +134,20 @@ def init_db():
         con.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS work_earnings BIGINT NOT NULL DEFAULT 0")
         con.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS current_job TEXT")
         con.execute("""
+        CREATE TABLE IF NOT EXISTS player_stats (
+            user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            stat_key TEXT NOT NULL,
+            stat_value BIGINT NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, stat_key)
+        )""")
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS player_achievements (
+            user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            achievement_id TEXT NOT NULL,
+            unlocked_at BIGINT NOT NULL,
+            PRIMARY KEY (user_id, achievement_id)
+        )""")
+        con.execute("""
         CREATE TABLE IF NOT EXISTS businesses (
             user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
             business_id TEXT NOT NULL,
@@ -139,6 +185,93 @@ def update_player(user_id, **fields):
         con.execute(f"UPDATE players SET {sql} WHERE user_id=%s", values)
 
 
+
+def add_stat(user_id, stat_key, amount=1):
+    with connect() as con:
+        con.execute(
+            """INSERT INTO player_stats(user_id, stat_key, stat_value) VALUES(%s,%s,%s)
+               ON CONFLICT(user_id, stat_key) DO UPDATE
+               SET stat_value=player_stats.stat_value + EXCLUDED.stat_value""",
+            (user_id, stat_key, amount)
+        )
+
+
+def achievement_metrics(user_id, player=None):
+    p = player or get_player(type("UserRef", (), {"id": user_id})())
+    with connect() as con:
+        rows = con.execute("SELECT stat_key, stat_value FROM player_stats WHERE user_id=%s", (user_id,)).fetchall()
+        kiosk = con.execute("SELECT 1 FROM businesses WHERE user_id=%s AND business_id='kiosk'", (user_id,)).fetchone()
+    stats = {row["stat_key"]: row["stat_value"] for row in rows}
+    return {
+        "work_shifts": p.get("work_shifts", 0),
+        "work_earnings": p.get("work_earnings", 0),
+        "xp": p.get("xp", 0),
+        "capital": p.get("cash", 0) + p.get("bank", 0),
+        "bank_deposited": stats.get("bank_deposited", 0),
+        "daily_claims": stats.get("daily_claims", 0),
+        "kiosk_owned": 1 if kiosk else 0,
+        "business_income": stats.get("business_income", 0),
+    }
+
+
+def check_achievements(user_id):
+    p = get_player(type("UserRef", (), {"id": user_id})())
+    metrics = achievement_metrics(user_id, p)
+    unlocked = []
+    total_cash = total_xp = 0
+    now = int(time.time())
+    with connect() as con:
+        for item in ACHIEVEMENTS:
+            if metrics.get(item["metric"], 0) < item["target"]:
+                continue
+            inserted = con.execute(
+                """INSERT INTO player_achievements(user_id, achievement_id, unlocked_at)
+                   VALUES(%s,%s,%s) ON CONFLICT DO NOTHING RETURNING achievement_id""",
+                (user_id, item["id"], now)
+            ).fetchone()
+            if inserted:
+                unlocked.append(item)
+                total_cash += item["cash"]
+                total_xp += item["xp"]
+        if total_cash or total_xp:
+            new_cash = p["cash"] + total_cash
+            new_xp = p["xp"] + total_xp
+            con.execute(
+                "UPDATE players SET cash=%s, xp=%s, level=%s WHERE user_id=%s",
+                (new_cash, new_xp, max(1, new_xp // 250 + 1), user_id)
+            )
+    return unlocked
+
+
+def achievement_notice(unlocked):
+    if not unlocked:
+        return ""
+    lines = ["\n\n🏆 <b>Новое достижение!</b>"]
+    for item in unlocked:
+        lines.append(f"\n🎖️ <b>{item['title']}</b> — награда ${item['cash']:,} и {item['xp']} XP")
+    return "".join(lines)
+
+
+def achievements_text(user_id):
+    p = get_player(type("UserRef", (), {"id": user_id})())
+    metrics = achievement_metrics(user_id, p)
+    with connect() as con:
+        rows = con.execute("SELECT achievement_id FROM player_achievements WHERE user_id=%s", (user_id,)).fetchall()
+    claimed = {row["achievement_id"] for row in rows}
+    lines = [f"🏆 <b>Достижения Economy Life</b>\nОткрыто: <b>{len(claimed)}/{len(ACHIEVEMENTS)}</b>\n"]
+    current_category = None
+    for item in ACHIEVEMENTS:
+        if item["category"] != current_category:
+            current_category = item["category"]
+            lines.append(f"\n<b>{current_category}</b>")
+        done = item["id"] in claimed
+        value = metrics.get(item["metric"], 0)
+        progress = min(value, item["target"])
+        status = "✅" if done else f"▫️ {progress:,}/{item['target']:,}"
+        lines.append(f"\n{status} <b>{item['title']}</b> — {item['description']}\n   Награда: ${item['cash']:,} + {item['xp']} XP")
+    return "".join(lines)
+
+
 def keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"),
@@ -147,6 +280,7 @@ def keyboard():
         [InlineKeyboardButton(text="🎁 Ежедневная награда", callback_data="daily")],
         [InlineKeyboardButton(text="🏦 Банк", callback_data="bank"),
          InlineKeyboardButton(text="🏢 Бизнес", callback_data="business")],
+        [InlineKeyboardButton(text="🏆 Достижения", callback_data="achievements")],
         [InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")]
     ])
 
@@ -251,6 +385,17 @@ async def menu(message: Message):
     await message.answer("🏙️ <b>Главное меню Economy Life</b>", reply_markup=keyboard())
 
 
+@router.callback_query(F.data == "achievements")
+async def show_achievements(call: CallbackQuery):
+    # Check once more so achievements earned before opening the screen are credited.
+    unlocked = check_achievements(call.from_user.id)
+    text = achievements_text(call.from_user.id) + achievement_notice(unlocked)
+    await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ В меню", callback_data="home")]
+    ]))
+    await call.answer()
+
+
 @router.callback_query(F.data == "profile")
 async def profile(call: CallbackQuery):
     p = get_player(call.from_user)
@@ -343,7 +488,9 @@ async def take_job(call: CallbackQuery):
         **{last_work_column: now}
     )
     p = get_player(call.from_user)
-    await call.message.edit_text(f"{job['title']}\n✅ Смена завершена!\nЗаработок: <b>${reward:,}</b>\nПолучено опыта: <b>+{gained_xp} XP</b>\nОбщий опыт: <b>{xp:,} XP</b>\n\n{profile_text(p)}", reply_markup=keyboard())
+    unlocked = check_achievements(call.from_user.id)
+    p = get_player(call.from_user)
+    await call.message.edit_text(f"{job['title']}\n✅ Смена завершена!\nЗаработок: <b>${reward:,}</b>\nПолучено опыта: <b>+{gained_xp} XP</b>\nОбщий опыт: <b>{p['xp']:,} XP</b>\n\n{profile_text(p)}{achievement_notice(unlocked)}", reply_markup=keyboard())
     await call.answer("Зарплата зачислена!")
 
 
@@ -357,8 +504,10 @@ async def daily(call: CallbackQuery):
         return
     reward = 750
     update_player(call.from_user.id, cash=p["cash"] + reward, last_daily=now)
+    add_stat(call.from_user.id, "daily_claims", 1)
+    unlocked = check_achievements(call.from_user.id)
     p = get_player(call.from_user)
-    await call.message.edit_text(f"🎁 Ежедневная награда: <b>+${reward}</b>\n\n{profile_text(p)}", reply_markup=keyboard())
+    await call.message.edit_text(f"🎁 Ежедневная награда: <b>+${reward}</b>\n\n{profile_text(p)}{achievement_notice(unlocked)}", reply_markup=keyboard())
     await call.answer("Награда получена!")
 
 
@@ -384,7 +533,9 @@ async def deposit(call: CallbackQuery):
         await call.answer("Недостаточно наличных.", show_alert=True)
         return
     update_player(call.from_user.id, cash=p["cash"] - 500, bank=p["bank"] + 500)
-    await call.message.edit_text(profile_text(get_player(call.from_user)), reply_markup=keyboard())
+    add_stat(call.from_user.id, "bank_deposited", 500)
+    unlocked = check_achievements(call.from_user.id)
+    await call.message.edit_text(profile_text(get_player(call.from_user)) + achievement_notice(unlocked), reply_markup=keyboard())
     await call.answer("$500 внесено в банк.")
 
 
@@ -437,8 +588,9 @@ async def buy_kiosk(call: CallbackQuery):
             (call.from_user.id, "kiosk", now, now)
         )
         con.execute("UPDATE players SET cash=cash-3000 WHERE user_id=%s", (call.from_user.id,))
+    unlocked = check_achievements(call.from_user.id)
     await call.message.edit_text(
-        "🏪 Ты купил киоск! Он приносит $100 в час.\n\n" + profile_text(get_player(call.from_user)),
+        "🏪 Ты купил киоск! Он приносит $100 в час.\n\n" + profile_text(get_player(call.from_user)) + achievement_notice(unlocked),
         reply_markup=keyboard()
     )
     await call.answer("Покупка успешна!")
@@ -465,8 +617,10 @@ async def collect(call: CallbackQuery):
             (now, call.from_user.id)
         )
         con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s", (reward, call.from_user.id))
+    add_stat(call.from_user.id, "business_income", reward)
+    unlocked = check_achievements(call.from_user.id)
     await call.message.edit_text(
-        f"💸 Ты забрал <b>${reward}</b> дохода!\n\n" + profile_text(get_player(call.from_user)),
+        f"💸 Ты забрал <b>${reward}</b> дохода!\n\n" + profile_text(get_player(call.from_user)) + achievement_notice(unlocked),
         reply_markup=keyboard()
     )
     await call.answer("Доход получен!")
