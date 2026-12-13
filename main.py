@@ -2322,6 +2322,68 @@ def exchange_init_db(con):
                 (now + EXCHANGE_EVENT_INTERVAL,))
 
 
+    con.execute("""CREATE TABLE IF NOT EXISTS stock_lots (
+        id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+        corp_id TEXT NOT NULL REFERENCES world_corporations(id), shares BIGINT NOT NULL CHECK(shares>0),
+        acquired_at BIGINT NOT NULL)""")
+    con.execute("CREATE INDEX IF NOT EXISTS stock_lots_lookup ON stock_lots(user_id,corp_id,acquired_at,id)")
+    con.execute("""CREATE TABLE IF NOT EXISTS dividend_profit (
+        corp_id TEXT NOT NULL REFERENCES world_corporations(id), day_end BIGINT NOT NULL,
+        profit BIGINT NOT NULL, PRIMARY KEY(corp_id,day_end))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS dividend_payments (
+        user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+        corp_id TEXT NOT NULL REFERENCES world_corporations(id), day_end BIGINT NOT NULL,
+        shares BIGINT NOT NULL, gross BIGINT NOT NULL, tax BIGINT NOT NULL, net BIGINT NOT NULL,
+        notified BOOLEAN NOT NULL DEFAULT FALSE, PRIMARY KEY(user_id,corp_id,day_end))""")
+    if con.execute("INSERT INTO exchange_meta(key,value) VALUES('dividend_start',%s) ON CONFLICT DO NOTHING RETURNING key", (now,)).fetchone():
+        # Reconstruct remaining FIFO lots from historical buys, preserving holdings.
+        for h in con.execute("SELECT * FROM stock_holdings WHERE shares>0").fetchall():
+            remaining = h['shares']
+            for t in con.execute("SELECT shares,created_at FROM stock_trades WHERE user_id=%s AND corp_id=%s AND side='buy' ORDER BY id DESC", (h['user_id'],h['corp_id'])).fetchall():
+                take = min(remaining,t['shares'])
+                if take:
+                    con.execute("INSERT INTO stock_lots(user_id,corp_id,shares,acquired_at) VALUES(%s,%s,%s,%s)",(h['user_id'],h['corp_id'],take,t['created_at']))
+                    remaining -= take
+                if not remaining: break
+            if remaining:
+                con.execute("INSERT INTO stock_lots(user_id,corp_id,shares,acquired_at) VALUES(%s,%s,%s,%s)",(h['user_id'],h['corp_id'],remaining,now))
+        con.execute("INSERT INTO exchange_meta(key,value) VALUES('dividend_next',%s)",(dividend_boundary(now),))
+
+
+def dividend_boundary(ts):
+    return ((ts + 10800)//86400 + 1)*86400 - 10800
+
+
+def dividend_pay(con, boundary):
+    for c in con.execute("SELECT * FROM world_corporations ORDER BY id").fetchall():
+        r = con.execute("SELECT profit FROM dividend_profit WHERE corp_id=%s AND day_end=%s",(c['id'],boundary)).fetchone()
+        pool = max(0, r['profit'] if r else 0)*30//100
+        if not pool: continue
+        for h in con.execute("SELECT user_id,SUM(shares) AS shares FROM stock_lots WHERE corp_id=%s AND acquired_at<=%s GROUP BY user_id ORDER BY user_id",(c['id'],boundary-86400)).fetchall():
+            gross = pool*int(h['shares'])//c['shares_total']
+            if not gross: continue
+            tax = gross*5//100
+            net = gross-tax
+            if con.execute("INSERT INTO dividend_payments(user_id,corp_id,day_end,shares,gross,tax,net) VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING user_id",(h['user_id'],c['id'],boundary,h['shares'],gross,tax,net)).fetchone():
+                con.execute("UPDATE players SET bank=bank+%s WHERE user_id=%s",(net,h['user_id']))
+                con.execute("UPDATE world_corporations SET cash=cash-%s WHERE id=%s",(gross,c['id']))
+    con.execute("DELETE FROM dividend_profit WHERE day_end<=%s",(boundary,))
+
+
+def exchange_settle_all(con, now):
+    # Serialize settlement and trades; use current clock after obtaining lock.
+    con.execute("SELECT pg_advisory_xact_lock(68102431)")
+    now = max(now, int(time.time()))
+    row = con.execute("SELECT value FROM exchange_meta WHERE key='dividend_next' FOR UPDATE").fetchone()
+    boundary = row['value']
+    while boundary <= now:
+        exchange_accrue(con,boundary)
+        dividend_pay(con,boundary)
+        boundary += 86400
+        con.execute("UPDATE exchange_meta SET value=%s WHERE key='dividend_next'",(boundary,))
+    exchange_accrue(con,now)
+
+
 def exchange_maybe_new_event(con, now):
     row = con.execute("SELECT value FROM exchange_meta WHERE key='next_event_at' FOR UPDATE").fetchone()
     if row is None or now < row["value"]:
@@ -2336,21 +2398,31 @@ def exchange_maybe_new_event(con, now):
     con.execute("UPDATE exchange_meta SET value=%s WHERE key='next_event_at'", (now + EXCHANGE_EVENT_INTERVAL,))
 
 
-def exchange_settle_all(con, now):
+def exchange_accrue(con, now):
     """Accrue corporate profit up to `now`, update quotes and maybe generate an event."""
     corps = con.execute("SELECT * FROM world_corporations ORDER BY id FOR UPDATE").fetchall()
-    events = con.execute("SELECT * FROM corp_events WHERE ends_at > %s AND starts_at <= %s", (now, now)).fetchall()
+    start = con.execute("SELECT value FROM exchange_meta WHERE key='dividend_start'").fetchone()['value']
     for corp in corps:
-        cid = corp["id"]
-        hours = max(0, now - corp["last_update"]) / 3600
-        rev_mult, exp_mult = 1.0, 1.0
-        for ev in events:
-            if ev["corp_id"] == cid:
-                rev_mult *= float(ev["revenue_mult"])
-                exp_mult *= float(ev["expense_mult"])
-        profit = int(round((corp["revenue_hour"] * rev_mult - corp["expense_hour"] * exp_mult) * hours))
-        if hours > 0:
-            con.execute("INSERT INTO corp_profit_log(corp_id,period_end,profit) VALUES(%s,%s,%s)", (cid, now, profit))
+        cid = corp['id']
+        last = corp['last_update']
+        if now <= last: continue
+        events = con.execute("SELECT * FROM corp_events WHERE corp_id=%s AND ends_at>%s AND starts_at<%s",(cid,last,now)).fetchall()
+        def profit_between(lo, hi):
+            if hi <= lo: return 0
+            cuts = sorted({lo,hi} | {t for ev in events for t in (ev['starts_at'],ev['ends_at']) if lo<t<hi})
+            total = 0
+            for a,b in zip(cuts,cuts[1:]):
+                rm,em=1.0,1.0
+                for ev in events:
+                    if ev['starts_at']<=a<ev['ends_at']:
+                        rm*=float(ev['revenue_mult']); em*=float(ev['expense_mult'])
+                total += (corp['revenue_hour']*rm-corp['expense_hour']*em)*(b-a)/3600
+            return round(total)
+        profit = profit_between(last,now)
+        con.execute("INSERT INTO corp_profit_log(corp_id,period_end,profit) VALUES(%s,%s,%s)",(cid,now,profit))
+        if now>max(last,start):
+            day_end = dividend_boundary(now-1)
+            con.execute("INSERT INTO dividend_profit(corp_id,day_end,profit) VALUES(%s,%s,%s) ON CONFLICT(corp_id,day_end) DO UPDATE SET profit=dividend_profit.profit+EXCLUDED.profit",(cid,day_end,profit_between(max(last,start),now)))
         con.execute("DELETE FROM corp_profit_log WHERE corp_id=%s AND period_end<=%s",
                     (cid, now - EXCHANGE_PROFIT_WINDOW))
         profit14 = con.execute("SELECT COALESCE(SUM(profit),0) AS total FROM corp_profit_log WHERE corp_id=%s",
@@ -2409,6 +2481,7 @@ def exchange_trade(user_id, corp_id, side, qty):
     now = int(time.time())
     with connect() as con:
         exchange_settle_all(con, now)
+        now = int(time.time())
         corp = con.execute("SELECT * FROM world_corporations WHERE id=%s", (corp_id,)).fetchone()
         player = con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE", (user_id,)).fetchone()
         if player is None:
@@ -2447,6 +2520,7 @@ def exchange_trade(user_id, corp_id, side, qty):
                     shares=stock_holdings.shares+EXCLUDED.shares,
                     total_cost=stock_holdings.total_cost+EXCLUDED.total_cost""",
                 (user_id, corp_id, qty, cost))
+            con.execute("INSERT INTO stock_lots(user_id,corp_id,shares,acquired_at) VALUES(%s,%s,%s,%s)",(user_id,corp_id,qty,now))
             message = f"Куплено {qty} акций за ${total:,} (комиссия ${fee:,})."
         else:
             if holding is None or holding["shares"] < qty:
@@ -2461,6 +2535,16 @@ def exchange_trade(user_id, corp_id, side, qty):
             else:
                 con.execute("""UPDATE stock_holdings SET shares=shares-%s, total_cost=total_cost-%s
                                WHERE user_id=%s AND corp_id=%s""", (qty, cost_basis, user_id, corp_id))
+            remaining = qty
+            for lot in con.execute("SELECT * FROM stock_lots WHERE user_id=%s AND corp_id=%s ORDER BY acquired_at,id FOR UPDATE",(user_id,corp_id)).fetchall():
+                take = min(remaining,lot["shares"])
+                if take == lot["shares"]:
+                    con.execute("DELETE FROM stock_lots WHERE id=%s",(lot["id"],))
+                else:
+                    con.execute("UPDATE stock_lots SET shares=shares-%s WHERE id=%s",(take,lot["id"]))
+                remaining -= take
+                if not remaining: break
+            if remaining: raise RuntimeError("Stock lot mismatch")
             message = f"Продано {qty} акций, получено ${total:,} (комиссия ${fee:,})."
 
         con.execute("""
@@ -2486,6 +2570,7 @@ def exchange_home_view(con):
         InlineKeyboardButton(text="💼 Мой портфель", callback_data="exch_portfolio"),
         InlineKeyboardButton(text="🧾 История сделок", callback_data="exch_history"),
     ])
+    buttons.append([InlineKeyboardButton(text="💰 Дивиденды", callback_data="exch_dividends")])
     buttons.append([InlineKeyboardButton(text="⬅️ В банк", callback_data="bank")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -2627,6 +2712,20 @@ async def exchange_portfolio(call: CallbackQuery):
     await call.answer()
 
 
+@router.callback_query(F.data == "exch_dividends")
+async def exchange_dividends(call: CallbackQuery):
+    get_player(call.from_user)
+    with connect() as con:
+        rows = con.execute("SELECT d.*,c.name FROM dividend_payments d JOIN world_corporations c ON c.id=d.corp_id WHERE user_id=%s ORDER BY day_end DESC,corp_id LIMIT 10",(call.from_user.id,)).fetchall()
+    lines = ["💰 <b>Дивиденды</b>", "30% прибыли · налог 5% · владение от 24 ч · выплаты 00:00 МСК", "Последние 10 выплат:"]
+    for r in rows:
+        day = datetime.fromtimestamp(r['day_end']+10800,tz=timezone.utc).strftime('%d.%m.%Y')
+        lines.append(f"{day} · {r['name']} · {r['shares']:,} акций: ${r['gross']:,}, налог ${r['tax']:,}, на счёт ${r['net']:,}")
+    if not rows: lines.append("Выплат пока нет.")
+    await exchange_safe_edit(call,"\n".join(lines),InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К котировкам",callback_data="exchange")]]))
+    await call.answer()
+
+
 @router.callback_query(F.data == "exch_history")
 async def exchange_history(call: CallbackQuery):
     get_player(call.from_user)
@@ -2710,6 +2809,16 @@ async def exchange_background_loop():
     while True:
         try:
             await asyncio.to_thread(exchange_tick_once)
+            with connect() as con:
+                pending = con.execute("SELECT d.*,c.name FROM dividend_payments d JOIN world_corporations c ON c.id=d.corp_id WHERE NOT notified ORDER BY day_end LIMIT 100").fetchall()
+            for r in pending:
+                try:
+                    await bot.send_message(r['user_id'], f"💰 Дивиденды: {r['name']}\nНа банковский счёт: ${r['net']:,} (налог ${r['tax']:,})")
+                except Exception:
+                    log.warning("Dividend notification failed for %s",r['user_id'])
+                else:
+                    with connect() as con:
+                        con.execute("UPDATE dividend_payments SET notified=TRUE WHERE user_id=%s AND corp_id=%s AND day_end=%s",(r['user_id'],r['corp_id'],r['day_end']))
         except asyncio.CancelledError:
             raise
         except Exception:
