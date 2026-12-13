@@ -2,6 +2,7 @@ import os
 import time
 import logging
 import html
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from contextlib import closing
 from datetime import datetime, timezone
 
@@ -356,6 +357,17 @@ def company_keyboard(user_id):
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
+BANK_INVESTMENT_PRODUCTS = {
+    "bonds": {"title": "Государственные облигации", "days": 7, "rate": 3, "min_xp": 0},
+    "fund": {"title": "Инвестиционный фонд", "days": 14, "rate": 8, "min_xp": 700},
+    "venture": {"title": "Венчурный проект", "days": 30, "rate": 20, "min_xp": 3000},
+}
+BANK_LOAN_PRODUCTS = {
+    "small": {"title": "Стартовый кредит", "principal": 10000, "total": 11000, "days": 7, "min_xp": 0},
+    "medium": {"title": "Персональный кредит", "principal": 50000, "total": 57500, "days": 14, "min_xp": 700},
+    "large": {"title": "Крупный кредит", "principal": 100000, "total": 120000, "days": 21, "min_xp": 3000},
+}
+
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing. Add it in Render Environment Variables.")
 if not DATABASE_URL:
@@ -378,6 +390,15 @@ class AdminSetup(StatesGroup):
 
 class AuctionSetup(StatesGroup):
     waiting_for_bid = State()
+
+class BankInvestmentSetup(StatesGroup):
+    waiting_for_amount = State()
+
+class BankRepaymentSetup(StatesGroup):
+    waiting_for_amount = State()
+
+class CryptoAmountSetup(StatesGroup):
+    waiting_for_amount = State()
 
 
 dp = Dispatcher(storage=MemoryStorage())
@@ -492,6 +513,74 @@ def init_db():
             status TEXT NOT NULL DEFAULT 'active'
         )""")
         con.execute("CREATE INDEX IF NOT EXISTS idx_property_auctions_active ON property_auctions(status, ends_at)")
+        # Banking expansion: active loans, fixed-term investments and audit history.
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS bank_loans (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            principal BIGINT NOT NULL CHECK (principal > 0),
+            total_due BIGINT NOT NULL CHECK (total_due >= principal),
+            paid BIGINT NOT NULL DEFAULT 0,
+            issued_at BIGINT NOT NULL,
+            due_at BIGINT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            late_fee BIGINT NOT NULL DEFAULT 0
+        )""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_bank_loans_user_status ON bank_loans(user_id,status)")
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS bank_investments (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            product_id TEXT NOT NULL,
+            principal BIGINT NOT NULL CHECK (principal > 0),
+            payout BIGINT NOT NULL CHECK (payout >= principal),
+            created_at BIGINT NOT NULL,
+            matures_at BIGINT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active'
+        )""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_bank_investments_user_status ON bank_investments(user_id,status,matures_at)")
+        # Virtual cryptocurrency wallets and mining rigs.
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS crypto_wallets (
+            user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            coin_id TEXT NOT NULL,
+            amount NUMERIC(24,8) NOT NULL DEFAULT 0 CHECK (amount >= 0),
+            PRIMARY KEY(user_id, coin_id)
+        )""")
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS crypto_miners (
+            user_id BIGINT PRIMARY KEY REFERENCES players(user_id) ON DELETE CASCADE,
+            coin_id TEXT NOT NULL DEFAULT 'btc',
+            level INTEGER NOT NULL DEFAULT 1,
+            last_claim BIGINT NOT NULL DEFAULT 0
+        )""")
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS crypto_rigs (
+            user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            rig_id TEXT NOT NULL,
+            quantity INTEGER NOT NULL DEFAULT 0 CHECK (quantity >= 0),
+            PRIMARY KEY(user_id, rig_id)
+        )""")
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS crypto_transactions (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            coin_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            amount NUMERIC(24,8) NOT NULL,
+            usd_value BIGINT NOT NULL,
+            created_at BIGINT NOT NULL
+        )""")
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS bank_transactions (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            amount BIGINT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            created_at BIGINT NOT NULL
+        )""")
+
         # Migrate existing kiosk owners into a retail company without deleting their legacy record.
         con.execute("""
             INSERT INTO player_companies(user_id,name,industry,created_at,prestige,total_invested)
@@ -1018,13 +1107,501 @@ async def bank(call: CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="➕ Положить $500", callback_data="deposit"),
          InlineKeyboardButton(text="➖ Снять $500", callback_data="withdraw")],
+        [InlineKeyboardButton(text="💳 Кредиты", callback_data="bank_loans"),
+         InlineKeyboardButton(text="📈 Инвестиции", callback_data="bank_invest")],
+        [InlineKeyboardButton(text="📋 Мои обязательства", callback_data="bank_overview")],
+        [InlineKeyboardButton(text="₿ Криптовалюты и майнинг", callback_data="crypto")],
+        [InlineKeyboardButton(text="📜 История операций", callback_data="bank_history")],
         [InlineKeyboardButton(text="⬅️ В меню", callback_data="home")]
     ])
     await call.message.edit_text(
-        f"🏦 <b>Банк</b>\nНаличные: ${p['cash']:,}\nНа счёте: ${p['bank']:,}\n\nОперации по $500.",
+        f"🏦 <b>Economy Life Bank</b>\nНаличные: ${p['cash']:,}\nНа счёте: ${p['bank']:,}\n\n"
+        "Здесь можно брать игровые кредиты и вкладывать свободные средства в срочные инвестиционные продукты.\n"
+        "Все ставки и доходность — внутриигровые и фиксированные.",
         reply_markup=kb
     )
     await call.answer()
+
+
+def bank_main_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💳 Кредиты", callback_data="bank_loans"),
+         InlineKeyboardButton(text="📈 Инвестиции", callback_data="bank_invest")],
+        [InlineKeyboardButton(text="📋 Мои обязательства", callback_data="bank_overview")],
+        [InlineKeyboardButton(text="₿ Криптовалюты и майнинг", callback_data="crypto")],
+        [InlineKeyboardButton(text="📜 История операций", callback_data="bank_history")],
+        [InlineKeyboardButton(text="⬅️ В банк", callback_data="bank")]
+    ])
+
+
+# All crypto assets below are fictional in-game currencies with fixed game prices.
+CRYPTO_COINS = {
+    "btc": {"name": "Bitcoim", "ticker": "BTCM", "price": 42000, "mine_hour": Decimal("0.00002000")},
+    "eth": {"name": "Etherevm", "ticker": "ETHV", "price": 2200, "mine_hour": Decimal("0.00040000")},
+    "sol": {"name": "Solanax", "ticker": "SOLX", "price": 95, "mine_hour": Decimal("0.00900000")},
+    "doge": {"name": "DogeCoinz", "ticker": "DOGZ", "price": 0.15, "mine_hour": Decimal("5.00000000")},
+    "xrp": {"name": "Ripplix", "ticker": "RIPX", "price": 0.60, "mine_hour": Decimal("1.20000000")},
+    "ltc": {"name": "Litecoim", "ticker": "LTCM", "price": 72, "mine_hour": Decimal("0.01500000")},
+}
+
+# Mining devices: power is a multiplier of the selected coin's base hourly yield.
+CRYPTO_RIGS = {
+    "starter": {"name": "HomeHash Mini", "price": 8000, "power": Decimal("1.0"), "description": "Тихий домашний аппарат"},
+    "basic": {"name": "HashBox S1", "price": 25000, "power": Decimal("1.5"), "description": "Начальный ASIC"},
+    "standard": {"name": "BitForge M3", "price": 75000, "power": Decimal("5"), "description": "Производительная установка"},
+    "pro": {"name": "Cryptex X7", "price": 200000, "power": Decimal("15"), "description": "Профессиональный майнер"},
+    "industrial": {"name": "MegaHash R12", "price": 650000, "power": Decimal("50"), "description": "Промышленная мощность"},
+    "quantum": {"name": "QuantumCore Z", "price": 2000000, "power": Decimal("180"), "description": "Элитный майнинг-комплекс"},
+}
+
+def crypto_rig_power(con, user_id):
+    rows = con.execute("SELECT rig_id, quantity FROM crypto_rigs WHERE user_id=%s", (user_id,)).fetchall()
+    return sum((CRYPTO_RIGS.get(r["rig_id"], {}).get("power", Decimal("0")) * int(r["quantity"]) for r in rows), Decimal("0")) or Decimal("1")
+
+def crypto_price(coin_id):
+    return Decimal(str(CRYPTO_COINS[coin_id]["price"]))
+
+def crypto_main_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🛒 Купить", callback_data="crypto_trade:buy"), InlineKeyboardButton(text="💵 Продать", callback_data="crypto_trade:sell")],
+        [InlineKeyboardButton(text="⛏️ Майнинг", callback_data="crypto_mining")],
+        [InlineKeyboardButton(text="👛 Мой криптокошелёк", callback_data="crypto_wallet")],
+        [InlineKeyboardButton(text="⬅️ В банк", callback_data="bank")]
+    ])
+
+@router.callback_query(F.data == "crypto")
+async def crypto_home(call: CallbackQuery):
+    p = get_player(call.from_user)
+    lines = ["₿ <b>Economy Life Crypto</b>", f"Наличные: ${p['cash']:,} | Банк: ${p['bank']:,}", "", "<b>Игровой рынок</b>"]
+    for c in CRYPTO_COINS.values():
+        lines.append(f"• {c['name']} ({c['ticker']}) — ${c['price']:,.2f}")
+    lines.append("\nКурсы фиксированы правилами игры. Это виртуальные активы, не реальные криптовалюты.")
+    await call.message.edit_text("\n".join(lines), reply_markup=crypto_main_keyboard())
+    await call.answer()
+
+@router.callback_query(F.data.startswith("crypto_trade:"))
+async def crypto_trade_start(call: CallbackQuery, state):
+    action = call.data.split(":",1)[1]
+    if action not in ("buy", "sell"):
+        await call.answer("Операция недоступна.", show_alert=True); return
+    rows = [[InlineKeyboardButton(text=f"{c['name']} ({c['ticker']})", callback_data=f"crypto_coin:{action}:{key}")] for key,c in CRYPTO_COINS.items()]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="crypto")])
+    await call.message.edit_text("Выбери игровую монету:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
+
+@router.callback_query(F.data.startswith("crypto_coin:"))
+async def crypto_coin_choose(call: CallbackQuery, state):
+    _, action, coin_id = call.data.split(":")
+    if coin_id not in CRYPTO_COINS or action not in ("buy", "sell"):
+        await call.answer("Монета не найдена.", show_alert=True); return
+    await state.set_state(CryptoAmountSetup.waiting_for_amount)
+    await state.update_data(crypto_action=action, crypto_coin=coin_id)
+    coin=CRYPTO_COINS[coin_id]
+    await call.message.answer(f"{ 'Покупка' if action=='buy' else 'Продажа' }: {coin['name']} ({coin['ticker']})\nИгровая цена: ${coin['price']:,.2f} за 1 монету.\nВведи количество монет (можно дробное, до 8 знаков). Для отмены — /cancel.")
+    await call.answer()
+
+@router.message(CryptoAmountSetup.waiting_for_amount)
+async def crypto_trade_amount(message: Message, state):
+    raw=(message.text or "").strip().replace(" ","").replace(",",".")
+    try:
+        amount=Decimal(raw)
+        if not amount.is_finite() or amount <= 0 or amount > Decimal("1000000000000") or amount.as_tuple().exponent < -8:
+            raise InvalidOperation
+    except (InvalidOperation, ValueError):
+        await message.answer("Введи положительное количество монет, максимум 8 знаков после запятой, или /cancel."); return
+    data=await state.get_data(); action=data.get("crypto_action"); coin_id=data.get("crypto_coin")
+    if action not in ("buy","sell") or coin_id not in CRYPTO_COINS:
+        await state.clear(); await message.answer("Операция устарела. Открой криптораздел заново."); return
+    price=crypto_price(coin_id); value=int((amount*price).to_integral_value(rounding=ROUND_DOWN))
+    if value < 1:
+        await message.answer("Сумма операции должна быть не меньше $1."); return
+    now=int(time.time()); coin=CRYPTO_COINS[coin_id]
+    with connect() as con:
+        player=con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE",(message.from_user.id,)).fetchone()
+        wallet=con.execute("SELECT amount FROM crypto_wallets WHERE user_id=%s AND coin_id=%s FOR UPDATE",(message.from_user.id,coin_id)).fetchone()
+        held=Decimal(wallet["amount"]) if wallet else Decimal("0")
+        if action=="buy":
+            if not player or player["cash"] < value:
+                await message.answer(f"Недостаточно наличных. Нужно ${value:,}."); return
+            con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s",(value,message.from_user.id))
+            con.execute("INSERT INTO crypto_wallets(user_id,coin_id,amount) VALUES(%s,%s,%s) ON CONFLICT(user_id,coin_id) DO UPDATE SET amount=crypto_wallets.amount+EXCLUDED.amount",(message.from_user.id,coin_id,amount))
+            kind="buy"
+        else:
+            if held < amount:
+                await message.answer(f"Недостаточно монет. В кошельке: {held:.8f} {coin['ticker']}."); return
+            con.execute("UPDATE crypto_wallets SET amount=amount-%s WHERE user_id=%s AND coin_id=%s",(amount,message.from_user.id,coin_id))
+            con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s",(value,message.from_user.id))
+            kind="sell"
+        con.execute("INSERT INTO crypto_transactions(user_id,coin_id,kind,amount,usd_value,created_at) VALUES(%s,%s,%s,%s,%s,%s)",(message.from_user.id,coin_id,kind,amount,value,now))
+    await state.clear()
+    await message.answer(f"{'✅ Куплено' if action=='buy' else '✅ Продано'}: {amount:.8f} {coin['ticker']}\nСумма: ${value:,}.",reply_markup=crypto_main_keyboard())
+
+@router.callback_query(F.data == "crypto_wallet")
+async def crypto_wallet(call: CallbackQuery):
+    with connect() as con:
+        rows=con.execute("SELECT coin_id,amount FROM crypto_wallets WHERE user_id=%s ORDER BY coin_id",(call.from_user.id,)).fetchall()
+    lines=["👛 <b>Мой криптокошелёк</b>"]; total=Decimal("0")
+    for row in rows:
+        coin=CRYPTO_COINS.get(row["coin_id"])
+        if not coin: continue
+        amount=Decimal(row["amount"]); worth=int(amount*crypto_price(row["coin_id"]))
+        total+=amount*crypto_price(row["coin_id"])
+        lines.append(f"• {coin['name']}: {amount:.8f} {coin['ticker']} ≈ ${worth:,}")
+    if not rows: lines.append("Пока нет криптовалют. Купи монеты или добудь их на майнинге.")
+    lines.append(f"\nОбщая игровая стоимость: ≈ ${int(total):,}")
+    await call.message.edit_text("\n".join(lines),reply_markup=crypto_main_keyboard()); await call.answer()
+
+@router.callback_query(F.data == "crypto_mining")
+async def crypto_mining(call: CallbackQuery, acknowledge=True):
+    if acknowledge:
+        await call.answer()
+    now=int(time.time())
+    with connect() as con:
+        miner=con.execute("SELECT * FROM crypto_miners WHERE user_id=%s",(call.from_user.id,)).fetchone()
+        if not miner:
+            con.execute("INSERT INTO crypto_miners(user_id,coin_id,level,last_claim) VALUES(%s,'btc',1,%s)",(call.from_user.id,now))
+            miner={"coin_id":"btc","level":1,"last_claim":now}
+        con.execute("INSERT INTO crypto_rigs(user_id,rig_id,quantity) VALUES(%s,'starter',1) ON CONFLICT(user_id,rig_id) DO NOTHING",(call.from_user.id,))
+        power=crypto_rig_power(con,call.from_user.id)
+    coin=CRYPTO_COINS[miner["coin_id"]]; left=max(0,now-miner["last_claim"]); accrued=min(left,86400)
+    speed=coin["mine_hour"]*Decimal(miner["level"])*power
+    reward=speed*Decimal(accrued)/Decimal(3600)
+    cost=15000*int(miner["level"])
+    rows=[[InlineKeyboardButton(text=f"Добывать: {c['name']}",callback_data=f"crypto_minecoin:{key}")] for key,c in CRYPTO_COINS.items()]
+    rows += [[InlineKeyboardButton(text="🖥️ Магазин майнеров",callback_data="crypto_rig_shop")],
+             [InlineKeyboardButton(text="⛏️ Забрать добытое",callback_data="crypto_mine_claim")],
+             [InlineKeyboardButton(text=f"⚙️ Улучшить ферму — ${cost:,}",callback_data="crypto_mine_upgrade")],
+             [InlineKeyboardButton(text="⬅️ Назад",callback_data="crypto")]]
+    text=(f"⛏️ <b>Майнинг-ферма</b>\nМонета: {coin['name']} ({coin['ticker']})\nУровень фермы: {miner['level']}\n"
+          f"Мощность оборудования: x{power:.1f}\nСкорость: {speed:.8f} {coin['ticker']}/час\nНакоплено к сбору: {reward:.8f} {coin['ticker']}\n"
+          f"Учёт времени ограничен 24 часами за один сбор. Мощность устройств суммируется.")
+    await call.message.edit_text(text,reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+@router.callback_query(F.data == "crypto_rig_shop")
+async def crypto_rig_shop(call: CallbackQuery):
+    with connect() as con:
+        miner=con.execute("SELECT * FROM crypto_miners WHERE user_id=%s",(call.from_user.id,)).fetchone()
+        rows_owned=con.execute("SELECT rig_id,quantity FROM crypto_rigs WHERE user_id=%s",(call.from_user.id,)).fetchall()
+        power=crypto_rig_power(con,call.from_user.id)
+    owned={r["rig_id"]:int(r["quantity"]) for r in rows_owned}
+    lines=["🖥️ <b>Магазин майнингового оборудования</b>",f"Текущая мощность: x{power:.1f}","", "Каждый аппарат добавляет мощность к общей скорости добычи:"]
+    buttons=[]
+    for key,rig in CRYPTO_RIGS.items():
+        lines.append(f"\n<b>{rig['name']}</b> — ${rig['price']:,}\nМощность: x{rig['power']} | У тебя: {owned.get(key,0)} шт.\n{rig['description']}")
+        buttons.append([InlineKeyboardButton(text=f"Купить {rig['name']} — ${rig['price']:,}",callback_data=f"crypto_rig_buy:{key}")])
+    buttons.append([InlineKeyboardButton(text="⬅️ К майнингу",callback_data="crypto_mining")])
+    await call.message.edit_text("\n".join(lines),reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)); await call.answer()
+
+@router.callback_query(F.data.startswith("crypto_rig_buy:"))
+async def crypto_rig_buy(call: CallbackQuery):
+    rig_id=call.data.split(":",1)[1]
+    if rig_id not in CRYPTO_RIGS:
+        await call.answer("Аппарат не найден.",show_alert=True); return
+    now=int(time.time()); rig=CRYPTO_RIGS[rig_id]; cost=rig["price"]
+    with connect() as con:
+        miner=con.execute("SELECT * FROM crypto_miners WHERE user_id=%s FOR UPDATE",(call.from_user.id,)).fetchone()
+        player=con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE",(call.from_user.id,)).fetchone()
+        if not miner:
+            await call.answer("Сначала открой майнинг.",show_alert=True); return
+        if now-miner["last_claim"]>0:
+            await call.answer("Сначала забери накопленную добычу, затем покупай оборудование.",show_alert=True); return
+        if not player or int(player["cash"])<cost:
+            await call.answer(f"Недостаточно наличных. Нужно ${cost:,}.",show_alert=True); return
+        con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s",(cost,call.from_user.id))
+        con.execute("INSERT INTO crypto_rigs(user_id,rig_id,quantity) VALUES(%s,%s,1) ON CONFLICT(user_id,rig_id) DO UPDATE SET quantity=crypto_rigs.quantity+1",(call.from_user.id,rig_id))
+    await call.answer(f"Куплен {rig['name']}!")
+    await crypto_rig_shop(call)
+
+@router.callback_query(F.data.startswith("crypto_minecoin:"))
+async def crypto_mine_coin(call: CallbackQuery):
+    coin_id=call.data.split(":",1)[1]
+    if coin_id not in CRYPTO_COINS: await call.answer("Монета не найдена.",show_alert=True); return
+    now=int(time.time())
+    with connect() as con:
+        current=con.execute("SELECT * FROM crypto_miners WHERE user_id=%s FOR UPDATE",(call.from_user.id,)).fetchone()
+        if current and now-current['last_claim']>0:
+            await call.answer("Сначала забери накопленную добычу, затем переключай монету.",show_alert=True); return
+        con.execute("INSERT INTO crypto_miners(user_id,coin_id,level,last_claim) VALUES(%s,%s,1,%s) ON CONFLICT(user_id) DO UPDATE SET coin_id=EXCLUDED.coin_id,last_claim=EXCLUDED.last_claim",(call.from_user.id,coin_id,now))
+    await crypto_mining(call)
+
+@router.callback_query(F.data == "crypto_mine_claim")
+async def crypto_mine_claim(call: CallbackQuery):
+    now=int(time.time())
+    with connect() as con:
+        miner=con.execute("SELECT * FROM crypto_miners WHERE user_id=%s FOR UPDATE",(call.from_user.id,)).fetchone()
+        if not miner:
+            con.execute("INSERT INTO crypto_miners(user_id,coin_id,level,last_claim) VALUES(%s,'btc',1,%s)",(call.from_user.id,now)); await call.answer("Ферма запущена. Начни добычу!",show_alert=True); return
+        elapsed=min(max(0,now-miner['last_claim']),86400)
+        coin_id=miner['coin_id']; power=crypto_rig_power(con,call.from_user.id); reward=CRYPTO_COINS[coin_id]['mine_hour']*Decimal(miner['level'])*power*Decimal(elapsed)/Decimal(3600)
+        if reward <= 0:
+            await call.answer("Пока нечего собирать. Подожди немного.",show_alert=True); return
+        con.execute("INSERT INTO crypto_wallets(user_id,coin_id,amount) VALUES(%s,%s,%s) ON CONFLICT(user_id,coin_id) DO UPDATE SET amount=crypto_wallets.amount+EXCLUDED.amount",(call.from_user.id,coin_id,reward))
+        con.execute("UPDATE crypto_miners SET last_claim=%s WHERE user_id=%s",(now,call.from_user.id))
+        con.execute("INSERT INTO crypto_transactions(user_id,coin_id,kind,amount,usd_value,created_at) VALUES(%s,%s,'mining',%s,%s,%s)",(call.from_user.id,coin_id,reward,int(reward*crypto_price(coin_id)),now))
+    await call.answer(f"Добыто {reward:.8f} {CRYPTO_COINS[coin_id]['ticker']}!")
+    await crypto_mining(call, acknowledge=False)
+
+@router.callback_query(F.data == "crypto_mine_upgrade")
+async def crypto_mine_upgrade(call: CallbackQuery):
+    with connect() as con:
+        player=con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE",(call.from_user.id,)).fetchone()
+        miner=con.execute("SELECT * FROM crypto_miners WHERE user_id=%s FOR UPDATE",(call.from_user.id,)).fetchone()
+        if not miner:
+            await call.answer("Сначала открой майнинг.",show_alert=True); return
+        cost=15000*int(miner['level'])
+        if int(time.time())-miner['last_claim']>0:
+            await call.answer("Сначала забери накопленную добычу, затем улучшай ферму.",show_alert=True); return
+        if not player or player['cash']<cost:
+            await call.answer(f"Нужно ${cost:,} наличными.",show_alert=True); return
+        if miner['level']>=10:
+            await call.answer("Ферма уже максимального 10 уровня.",show_alert=True); return
+        con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s",(cost,call.from_user.id))
+        con.execute("UPDATE crypto_miners SET level=level+1 WHERE user_id=%s",(call.from_user.id,))
+    await call.answer(f"Ферма улучшена до {miner['level']+1} уровня!")
+    await crypto_mining(call, acknowledge=False)
+
+@router.callback_query(F.data == "bank_loans")
+async def bank_loans(call: CallbackQuery):
+    p = get_player(call.from_user)
+    with connect() as con:
+        active = con.execute("SELECT * FROM bank_loans WHERE user_id=%s AND status='active' ORDER BY id DESC LIMIT 1", (call.from_user.id,)).fetchone()
+    if active:
+        remaining = max(0, active["total_due"] + active["late_fee"] - active["paid"])
+        text = ("💳 <b>Твой активный кредит</b>\n"
+                f"Получено: ${active['principal']:,}\nК погашению: ${remaining:,}\n"
+                f"Срок: {datetime.fromtimestamp(active['due_at']).strftime('%d.%m.%Y %H:%M')}\n")
+        if int(time.time()) > active["due_at"]:
+            text += "⚠️ Срок прошёл. Начисляется игровая пеня 1% в день, максимум 20% от суммы кредита.\n"
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💸 Погасить кредит", callback_data="bank_repay")],
+            [InlineKeyboardButton(text="⬅️ В банк", callback_data="bank")]
+        ])
+        await call.message.edit_text(text, reply_markup=kb)
+        await call.answer()
+        return
+    lines = ["💳 <b>Кредитный отдел</b>", f"Твой опыт: {p['xp']:,} XP", "\nДоступные предложения:"]
+    rows = []
+    for key, item in BANK_LOAN_PRODUCTS.items():
+        if p["xp"] < item["min_xp"]:
+            lines.append(f"🔒 {item['title']} — доступно с {item['min_xp']:,} XP")
+            continue
+        lines.append(f"• {item['title']}: ${item['principal']:,} → вернуть ${item['total']:,} за {item['days']} дн.")
+        rows.append([InlineKeyboardButton(text=f"Оформить: ${item['principal']:,}", callback_data=f"bank_loan:{key}")])
+    lines.append("\nМожно иметь только один непогашенный кредит. Досрочное погашение разрешено.")
+    rows.append([InlineKeyboardButton(text="⬅️ В банк", callback_data="bank")])
+    await call.message.edit_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("bank_loan:"))
+async def bank_issue_loan(call: CallbackQuery):
+    key = call.data.split(":", 1)[1]
+    item = BANK_LOAN_PRODUCTS.get(key)
+    if not item:
+        await call.answer("Предложение не найдено.", show_alert=True)
+        return
+    p = get_player(call.from_user)
+    if p["xp"] < item["min_xp"]:
+        await call.answer("Пока недостаточно опыта для этого кредита.", show_alert=True)
+        return
+    now = int(time.time())
+    with connect() as con:
+        con.execute("SELECT user_id FROM players WHERE user_id=%s FOR UPDATE", (call.from_user.id,))
+        active = con.execute("SELECT id FROM bank_loans WHERE user_id=%s AND status='active'", (call.from_user.id,)).fetchone()
+        if active:
+            await call.answer("Сначала погаси предыдущий кредит.", show_alert=True)
+            return
+        con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s", (item["principal"], call.from_user.id))
+        con.execute("INSERT INTO bank_loans(user_id,principal,total_due,issued_at,due_at) VALUES(%s,%s,%s,%s,%s)",
+                    (call.from_user.id, item["principal"], item["total"], now, now + item["days"] * 86400))
+        con.execute("INSERT INTO bank_transactions(user_id,kind,amount,note,created_at) VALUES(%s,'loan_issued',%s,%s,%s)",
+                    (call.from_user.id, item["principal"], item["title"], now))
+    p = get_player(call.from_user)
+    await call.message.edit_text(f"✅ <b>Кредит оформлен</b>\nЗачислено: ${item['principal']:,}\nК возврату: ${item['total']:,}\nСрок: {item['days']} дней.\nНаличные: ${p['cash']:,}", reply_markup=bank_main_keyboard())
+    await call.answer("Кредит зачислен.")
+
+
+@router.callback_query(F.data == "bank_invest")
+async def bank_invest(call: CallbackQuery):
+    p = get_player(call.from_user)
+    lines = ["📈 <b>Инвестиционный отдел</b>", f"Доступно на банковском счёте: ${p['bank']:,}", "", "Выбери продукт:"]
+    rows = []
+    for key, item in BANK_INVESTMENT_PRODUCTS.items():
+        locked = p["xp"] < item["min_xp"]
+        status = f"🔒 нужно {item['min_xp']:,} XP" if locked else f"+{item['rate']}% за {item['days']} дн."
+        lines.append(f"• <b>{item['title']}</b> — {status}")
+        if not locked:
+            rows.append([InlineKeyboardButton(text=item["title"], callback_data=f"bank_invest:{key}")])
+    lines.append("\nМинимальная сумма — $1 000. Досрочное закрытие не предусмотрено. Доходность фиксирована правилами игры и не связана с реальными рынками.")
+    rows.append([InlineKeyboardButton(text="📋 Мои инвестиции", callback_data="bank_my_invest")])
+    rows.append([InlineKeyboardButton(text="⬅️ В банк", callback_data="bank")])
+    await call.message.edit_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("bank_invest:"))
+async def bank_invest_choose(call: CallbackQuery, state):
+    key = call.data.split(":", 1)[1]
+    item = BANK_INVESTMENT_PRODUCTS.get(key)
+    p = get_player(call.from_user)
+    if not item or p["xp"] < item["min_xp"]:
+        await call.answer("Этот продукт пока недоступен.", show_alert=True)
+        return
+    await state.set_state(BankInvestmentSetup.waiting_for_amount)
+    await state.update_data(investment_product=key)
+    await call.message.answer(f"Введи сумму инвестиции в долларах (от $1 000 до ${p['bank']:,}).\nПродукт: {item['title']}\nДля отмены отправь /cancel.")
+    await call.answer()
+
+
+@router.message(BankInvestmentSetup.waiting_for_amount)
+async def bank_invest_amount(message: Message, state):
+    raw = (message.text or "").strip().replace(" ", "").replace(",", "").replace("$", "")
+    if not raw.isdigit() or int(raw) < 1000:
+        await message.answer("Введи целую сумму не меньше $1 000 или /cancel.")
+        return
+    amount = int(raw)
+    data = await state.get_data()
+    key = data.get("investment_product")
+    item = BANK_INVESTMENT_PRODUCTS.get(key)
+    if not item:
+        await state.clear()
+        await message.answer("Инвестиционный продукт не найден. Открой банк заново.")
+        return
+    now = int(time.time())
+    payout = amount + amount * item["rate"] // 100
+    with connect() as con:
+        player = con.execute("SELECT bank,xp FROM players WHERE user_id=%s FOR UPDATE", (message.from_user.id,)).fetchone()
+        if not player or player["bank"] < amount or player["xp"] < item["min_xp"]:
+            await message.answer("Недостаточно денег на банковском счёте или продукт стал недоступен.")
+            return
+        con.execute("UPDATE players SET bank=bank-%s WHERE user_id=%s", (amount, message.from_user.id))
+        con.execute("INSERT INTO bank_investments(user_id,product_id,principal,payout,created_at,matures_at) VALUES(%s,%s,%s,%s,%s,%s)",
+                    (message.from_user.id, key, amount, payout, now, now + item["days"] * 86400))
+        con.execute("INSERT INTO bank_transactions(user_id,kind,amount,note,created_at) VALUES(%s,'investment_open',%s,%s,%s)",
+                    (message.from_user.id, amount, item["title"], now))
+    await state.clear()
+    await message.answer(f"📈 <b>Инвестиция оформлена</b>\nПродукт: {item['title']}\nВложено: ${amount:,}\nВыплата при завершении: ${payout:,}\nСрок: {item['days']} дней.", reply_markup=bank_main_keyboard())
+
+
+@router.callback_query(F.data == "bank_my_invest")
+async def bank_my_invest(call: CallbackQuery):
+    now = int(time.time())
+    with connect() as con:
+        rows = con.execute("SELECT * FROM bank_investments WHERE user_id=%s AND status='active' ORDER BY matures_at", (call.from_user.id,)).fetchall()
+    if not rows:
+        text = "📈 Активных инвестиций пока нет."
+    else:
+        lines = ["📈 <b>Твои инвестиции</b>"]
+        for row in rows:
+            product = BANK_INVESTMENT_PRODUCTS.get(row["product_id"], {"title": row["product_id"]})
+            left = max(0, row["matures_at"] - now)
+            lines.append(f"• {product['title']}\n  Вложено: ${row['principal']:,}; выплата: ${row['payout']:,}\n  Осталось: {left // 86400} дн. {(left % 86400) // 3600} ч.")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💵 Забрать созревшие выплаты", callback_data="bank_invest_claim")], [InlineKeyboardButton(text="⬅️ Назад", callback_data="bank_invest")]])
+    await call.message.edit_text("\n".join(lines), reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data == "bank_invest_claim")
+async def bank_invest_claim(call: CallbackQuery):
+    now = int(time.time())
+    total = 0
+    with connect() as con:
+        rows = con.execute("SELECT * FROM bank_investments WHERE user_id=%s AND status='active' AND matures_at<=%s FOR UPDATE", (call.from_user.id, now)).fetchall()
+        for row in rows:
+            changed = con.execute("UPDATE bank_investments SET status='paid' WHERE id=%s AND status='active' RETURNING id", (row['id'],)).fetchone()
+            if changed:
+                total += row['payout']
+        if total:
+            con.execute("UPDATE players SET bank=bank+%s WHERE user_id=%s", (total, call.from_user.id))
+            con.execute("INSERT INTO bank_transactions(user_id,kind,amount,note,created_at) VALUES(%s,'investment_payout',%s,%s,%s)",
+                        (call.from_user.id, total, f"Выплаты по инвестициям: {len(rows)}", now))
+    await call.message.edit_text(f"✅ Выплачено на банковский счёт: <b>${total:,}</b>" if total else "Пока нет инвестиций, срок которых завершился.", reply_markup=bank_main_keyboard())
+    await call.answer()
+
+
+@router.callback_query(F.data == "bank_history")
+async def bank_history(call: CallbackQuery):
+    with connect() as con:
+        rows = con.execute("SELECT kind,amount,note,created_at FROM bank_transactions WHERE user_id=%s ORDER BY id DESC LIMIT 15", (call.from_user.id,)).fetchall()
+    if not rows:
+        text = "📜 Банковских операций пока нет."
+    else:
+        labels = {"deposit": "Пополнение счёта", "withdraw": "Снятие со счёта", "loan_issued": "Выдан кредит", "loan_repayment": "Погашение кредита", "investment_open": "Открыта инвестиция", "investment_payout": "Выплата инвестиции"}
+        lines = ["📜 <b>Последние банковские операции</b>"]
+        for row in rows:
+            when = datetime.fromtimestamp(row["created_at"]).strftime("%d.%m.%Y %H:%M")
+            lines.append(f"• {labels.get(row['kind'], row['kind'])}: ${row['amount']:,} — {html.escape(row['note'])} ({when})")
+        text = "\n".join(lines)
+    await call.message.edit_text(text, reply_markup=bank_main_keyboard())
+    await call.answer()
+
+
+@router.callback_query(F.data == "bank_overview")
+async def bank_overview(call: CallbackQuery):
+    now = int(time.time())
+    with connect() as con:
+        loan = con.execute("SELECT * FROM bank_loans WHERE user_id=%s AND status='active' ORDER BY id DESC LIMIT 1", (call.from_user.id,)).fetchone()
+        investments = con.execute("SELECT COUNT(*) AS n, COALESCE(SUM(principal),0) AS principal FROM bank_investments WHERE user_id=%s AND status='active'", (call.from_user.id,)).fetchone()
+    lines = ["📋 <b>Финансовая сводка</b>"]
+    if loan:
+        overdue_days = max(0, (now - loan['due_at']) // 86400)
+        fee = min(loan['principal'] // 5, loan['late_fee'] + (loan['total_due'] - loan['paid']) * overdue_days // 100)
+        due = max(0, loan['total_due'] + fee - loan['paid'])
+        lines.append(f"Кредит: ${due:,} к погашению; срок {datetime.fromtimestamp(loan['due_at']).strftime('%d.%m.%Y')}")
+    else:
+        lines.append("Кредитов нет.")
+    lines.append(f"Активных инвестиций: {investments['n']}; вложено: ${investments['principal']:,}")
+    await call.message.edit_text("\n".join(lines), reply_markup=bank_main_keyboard())
+    await call.answer()
+
+
+@router.callback_query(F.data == "bank_repay")
+async def bank_repay_start(call: CallbackQuery, state):
+    await state.set_state(BankRepaymentSetup.waiting_for_amount)
+    await call.message.answer("Введи сумму погашения кредита. Можно погасить часть или весь долг. Для отмены — /cancel.")
+    await call.answer()
+
+
+@router.message(BankRepaymentSetup.waiting_for_amount)
+async def bank_repay_amount(message: Message, state):
+    raw = (message.text or "").strip().replace(" ", "").replace(",", "").replace("$", "")
+    if not raw.isdigit() or int(raw) <= 0:
+        await message.answer("Введи положительную целую сумму или /cancel.")
+        return
+    amount = int(raw)
+    now = int(time.time())
+    with connect() as con:
+        player = con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE", (message.from_user.id,)).fetchone()
+        loan = con.execute("SELECT * FROM bank_loans WHERE user_id=%s AND status='active' ORDER BY id DESC LIMIT 1 FOR UPDATE", (message.from_user.id,)).fetchone()
+        if not player or not loan:
+            await state.clear()
+            await message.answer("Активный кредит не найден.")
+            return
+        overdue_days = max(0, (now - loan['due_at']) // 86400)
+        late_fee = min(loan['principal'] // 5, (loan['total_due'] - loan['paid']) * overdue_days // 100)
+        remaining = max(0, loan['total_due'] + late_fee - loan['paid'])
+        if player['cash'] < amount:
+            await message.answer(f"Недостаточно наличных. Доступно: ${player['cash']:,}.")
+            return
+        if amount > remaining:
+            await message.answer(f"Сумма превышает остаток долга ${remaining:,}. Введи меньшую сумму.")
+            return
+        new_paid = loan['paid'] + amount
+        status = 'paid' if new_paid >= loan['total_due'] + late_fee else 'active'
+        con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s", (amount, message.from_user.id))
+        con.execute("UPDATE bank_loans SET paid=%s,late_fee=%s,status=%s WHERE id=%s", (new_paid, late_fee, status, loan['id']))
+        con.execute("INSERT INTO bank_transactions(user_id,kind,amount,note,created_at) VALUES(%s,'loan_repayment',%s,%s,%s)",
+                    (message.from_user.id, amount, 'Погашение кредита', now))
+    await state.clear()
+    await message.answer(f"✅ Внесено в погашение: ${amount:,}.\n" + ("Кредит полностью погашен!" if status == 'paid' else f"Остаток долга: ${remaining-amount:,}."), reply_markup=bank_main_keyboard())
+
+
+@router.message(Command("cancel"), BankInvestmentSetup.waiting_for_amount)
+@router.message(Command("cancel"), BankRepaymentSetup.waiting_for_amount)
+@router.message(Command("cancel"), CryptoAmountSetup.waiting_for_amount)
+async def cancel_bank_operation(message: Message, state):
+    await state.clear()
+    await message.answer("Банковская операция отменена.", reply_markup=bank_main_keyboard())
 
 
 @router.callback_query(F.data == "deposit")
@@ -1034,6 +1611,8 @@ async def deposit(call: CallbackQuery):
         await call.answer("Недостаточно наличных.", show_alert=True)
         return
     update_player(call.from_user.id, cash=p["cash"] - 500, bank=p["bank"] + 500)
+    with connect() as con:
+        con.execute("INSERT INTO bank_transactions(user_id,kind,amount,note,created_at) VALUES(%s,'deposit',%s,%s,%s)", (call.from_user.id, 500, "Пополнение банковского счёта", int(time.time())))
     add_stat(call.from_user.id, "bank_deposited", 500)
     unlocked = check_achievements(call.from_user.id)
     await call.message.edit_text(profile_text(get_player(call.from_user)) + achievement_notice(unlocked), reply_markup=keyboard())
@@ -1047,6 +1626,8 @@ async def withdraw(call: CallbackQuery):
         await call.answer("На банковском счёте недостаточно средств.", show_alert=True)
         return
     update_player(call.from_user.id, cash=p["cash"] + 500, bank=p["bank"] - 500)
+    with connect() as con:
+        con.execute("INSERT INTO bank_transactions(user_id,kind,amount,note,created_at) VALUES(%s,'withdraw',%s,%s,%s)", (call.from_user.id, 500, "Снятие с банковского счёта", int(time.time())))
     await call.message.edit_text(profile_text(get_player(call.from_user)), reply_markup=keyboard())
     await call.answer("$500 снято.")
 
