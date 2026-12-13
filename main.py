@@ -300,5 +300,6 @@ async def startup():
 
 @app.on_event("shutdown")
 async def shutdown():
-    await bot.delete_webhook()
+    # Do not delete the webhook when Render restarts or sleeps the service.
+    # Telegram should keep the webhook URL and retry pending updates later.
     await bot.session.close()
