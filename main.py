@@ -2838,6 +2838,51 @@ def ipo_init_db(con):
         user_id BIGINT REFERENCES players(user_id), quantity BIGINT NOT NULL,
         amount BIGINT NOT NULL, created_at BIGINT NOT NULL)""")
 
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_lots (
+        id BIGSERIAL PRIMARY KEY, company_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
+        quantity BIGINT NOT NULL CHECK(quantity>=0), cost BIGINT NOT NULL, acquired_at BIGINT NOT NULL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_orders (
+        company_id BIGINT NOT NULL, user_id BIGINT NOT NULL, quantity BIGINT NOT NULL CHECK(quantity>0),
+        created_at BIGINT NOT NULL, PRIMARY KEY(company_id,user_id))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_secondary (
+        id BIGSERIAL PRIMARY KEY, company_id BIGINT NOT NULL, seller BIGINT NOT NULL, buyer BIGINT NOT NULL,
+        quantity BIGINT NOT NULL, amount BIGINT NOT NULL, tax BIGINT NOT NULL, created_at BIGINT NOT NULL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_stage3_meta (company_id BIGINT PRIMARY KEY, next_day BIGINT NOT NULL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ipo_dividends (company_id BIGINT, user_id BIGINT, day_end BIGINT,
+        gross BIGINT NOT NULL, tax BIGINT NOT NULL, PRIMARY KEY(company_id,user_id,day_end))""")
+    for c in con.execute("SELECT * FROM ipo_public ORDER BY user_id").fetchall():
+        ipo_stage3_seed(con,c,int(time.time()))
+
+
+def ipo_stage3_seed(con,c,now):
+    cid=c['user_id']
+    if not con.execute("INSERT INTO ipo_stage3_meta VALUES(%s,%s) ON CONFLICT DO NOTHING RETURNING company_id",(cid,dividend_boundary(now))).fetchone(): return
+    for h in con.execute("SELECT * FROM ipo_holdings WHERE company_id=%s",(cid,)).fetchall():
+        uid=h['user_id']; remaining=h['quantity']
+        if uid==cid:
+            q=min(remaining,700000); remaining-=q
+            if q: con.execute("INSERT INTO ipo_lots(company_id,user_id,quantity,cost,acquired_at) VALUES(%s,%s,%s,0,%s)",(cid,uid,q,c['listed_at']))
+        for t in con.execute("SELECT * FROM ipo_primary_trades WHERE company_id=%s AND user_id=%s ORDER BY id",(cid,uid)).fetchall():
+            q=min(remaining,t['quantity']); remaining-=q
+            if q: con.execute("INSERT INTO ipo_lots(company_id,user_id,quantity,cost,acquired_at) VALUES(%s,%s,%s,%s,%s)",(cid,uid,q,t['amount']*q//t['quantity'],t['created_at']))
+        if remaining: con.execute("INSERT INTO ipo_lots(company_id,user_id,quantity,cost,acquired_at) VALUES(%s,%s,%s,0,%s)",(cid,uid,remaining,now))
+
+
+def ipo_stage3_pay(con,c,now):
+    cid=c['user_id']; ipo_stage3_seed(con,c,now)
+    day=con.execute("SELECT next_day FROM ipo_stage3_meta WHERE company_id=%s FOR UPDATE",(cid,)).fetchone()['next_day']
+    while day<=now:
+        d=con.execute("SELECT * FROM ipo_daily WHERE user_id=%s AND day_end=%s",(cid,day)).fetchone()
+        pool=min(max(0,c['treasury']),max(0,int((d['revenue_seconds']-d['expense_seconds'])/3600))*30//100) if d and day-86400>=c['listed_at'] else 0
+        for h in con.execute("SELECT user_id,SUM(quantity) AS q FROM ipo_lots WHERE company_id=%s AND acquired_at<=%s AND quantity>0 GROUP BY user_id ORDER BY user_id",(cid,day-86400)).fetchall():
+            gross=pool*int(h['q'])//c['issued']; tax=gross*5//100
+            if gross:
+                con.execute("INSERT INTO ipo_dividends VALUES(%s,%s,%s,%s,%s)",(cid,h['user_id'],day,gross,tax))
+                con.execute("UPDATE players SET bank=bank+%s WHERE user_id=%s",(gross-tax,h['user_id']))
+                con.execute("UPDATE ipo_public SET treasury=treasury-%s WHERE user_id=%s",(gross,cid)); c['treasury']-=gross
+        day+=86400
+        con.execute("UPDATE ipo_stage3_meta SET next_day=%s WHERE company_id=%s",(day,cid))
+
 
 def ipo_public_row(con, uid):
     return con.execute("SELECT * FROM ipo_public WHERE user_id=%s",(uid,)).fetchone()
@@ -2931,6 +2976,7 @@ async def ipo_launch(call: CallbackQuery):
         con.execute("UPDATE players SET cash=cash-250000 WHERE user_id=%s",(uid,))
         con.execute("INSERT INTO ipo_public(user_id,listed_at,price_cents) VALUES(%s,%s,%s)",(uid,now,price))
         con.execute("INSERT INTO ipo_holdings VALUES(%s,%s,700000)",(uid,uid))
+        ipo_stage3_seed(con,ipo_public_row(con,uid),now)
         # Uncollected private income is settled under the old rules before switching.
         r=e=0
         for b in con.execute("SELECT * FROM company_branches WHERE user_id=%s FOR UPDATE",(uid,)).fetchall():
@@ -2961,8 +3007,9 @@ async def ipo_view(call: CallbackQuery):
         h=con.execute("SELECT quantity FROM ipo_holdings WHERE company_id=%s AND user_id=%s",(uid,call.from_user.id)).fetchone()
     if not c: await call.answer('Компания не найдена'); return
     rows=[[InlineKeyboardButton(text=f'Купить {q} акций',callback_data=f'ipo_buy:{uid}:{q}')] for q in (1,10,100,1000,10000) if q<=c['available']]
+    rows.extend([[InlineKeyboardButton(text='Продать / снять заявку',callback_data=f'ipo_offer:{uid}')],[InlineKeyboardButton(text='Заявки продавцов',callback_data=f'ipo_orders:{uid}')],[InlineKeyboardButton(text='Мои дивиденды',callback_data=f'ipo_div:{uid}')]])
     rows.append([InlineKeyboardButton(text='⬅️ Компании',callback_data='ipo_market')])
-    await call.message.edit_text(f"🏢 <b>{html.escape(c['name'])}</b>\nЦена: ${c['price_cents']/100:.2f}\nСвободно: {c['available']:,}\nВаши акции: {h['quantity'] if h else 0:,}\nБюджет: ${c['treasury']:,}\nВторичная торговля пока недоступна.",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.message.edit_text(f"🏢 <b>{html.escape(c['name'])}</b>\nЦена: ${c['price_cents']/100:.2f}\nСвободно: {c['available']:,}\nВаши акции: {h['quantity'] if h else 0:,}\nБюджет: ${c['treasury']:,}\nВторичная торговля: заявки игроков.",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
 
 
@@ -2974,6 +3021,7 @@ async def ipo_buy(call: CallbackQuery):
         con.execute("SELECT pg_advisory_xact_lock(%s)",(cid,))
         c=con.execute("SELECT * FROM ipo_public WHERE user_id=%s FOR UPDATE",(cid,)).fetchone()
         if not c or c['available']<qty: await call.answer('Недостаточно акций',show_alert=True); return
+        ipo_record(con,cid,int(time.time())); ipo_collect_public(con,cid,int(time.time())); ipo_stage3_pay(con,ipo_public_row(con,cid),int(time.time()))
         amount=(c['price_cents']*qty+99)//100; fee=(amount+99)//100
         p=con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE",(uid,)).fetchone()
         if not p or p['cash']<amount+fee: await call.answer('Недостаточно наличных',show_alert=True); return
@@ -2981,8 +3029,75 @@ async def ipo_buy(call: CallbackQuery):
         con.execute("UPDATE ipo_public SET available=available-%s,treasury=treasury+%s WHERE user_id=%s",(qty,amount,cid))
         con.execute("INSERT INTO ipo_holdings VALUES(%s,%s,%s) ON CONFLICT(company_id,user_id) DO UPDATE SET quantity=ipo_holdings.quantity+EXCLUDED.quantity",(cid,uid,qty))
         con.execute("INSERT INTO ipo_primary_trades(company_id,user_id,quantity,amount,created_at) VALUES(%s,%s,%s,%s,%s)",(cid,uid,qty,amount,int(time.time())))
+        con.execute("INSERT INTO ipo_lots(company_id,user_id,quantity,cost,acquired_at) VALUES(%s,%s,%s,%s,%s)",(cid,uid,qty,amount+fee,int(time.time())))
     await call.message.edit_text(f'✅ Куплено {qty:,} акций за ${amount:,}, комиссия ${fee:,}.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='К компаниям',callback_data='ipo_market')]]))
     await call.answer()
+
+
+@router.callback_query(F.data.startswith('ipo_offer:'))
+async def ipo_offer(call: CallbackQuery):
+    cid=int(call.data.split(':')[1]); uid=call.from_user.id
+    with connect() as con:
+        h=con.execute("SELECT quantity FROM ipo_holdings WHERE company_id=%s AND user_id=%s",(cid,uid)).fetchone()
+    rows=[[InlineKeyboardButton(text=f'Выставить {q:,}',callback_data=f'ipo_set:{cid}:{q}')] for q in (1,10,100,1000,10000,100000) if h and q<=h['quantity']]
+    rows.extend([[InlineKeyboardButton(text='Снять заявку',callback_data=f'ipo_set:{cid}:0')],[InlineKeyboardButton(text='Назад',callback_data=f'ipo_view:{cid}')]])
+    await call.message.edit_text('Выбери количество. Заявка заменяет предыдущую; цена определяется при покупке.',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)); await call.answer()
+
+@router.callback_query(F.data.startswith('ipo_set:'))
+async def ipo_set(call: CallbackQuery):
+    _,cid,q=call.data.split(':'); cid=int(cid); q=int(q); uid=call.from_user.id
+    if q not in (0,1,10,100,1000,10000,100000): await call.answer('Неверное количество'); return
+    with connect() as con:
+        con.execute("SELECT pg_advisory_xact_lock(%s)",(cid,))
+        h=con.execute("SELECT quantity FROM ipo_holdings WHERE company_id=%s AND user_id=%s",(cid,uid)).fetchone()
+        if q and (not h or h['quantity']<q): await call.answer('Недостаточно акций'); return
+        con.execute("DELETE FROM ipo_orders WHERE company_id=%s AND user_id=%s",(cid,uid))
+        if q: con.execute("INSERT INTO ipo_orders VALUES(%s,%s,%s,%s)",(cid,uid,q,int(time.time())))
+    await call.answer('Заявка обновлена'); await call.message.edit_text('Заявка обновлена.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Назад',callback_data=f'ipo_view:{cid}')]]))
+
+@router.callback_query(F.data.startswith('ipo_orders:'))
+async def ipo_orders(call: CallbackQuery):
+    cid=int(call.data.split(':')[1]); uid=call.from_user.id
+    with connect() as con:
+        c=ipo_public_row(con,cid); orders=con.execute("SELECT * FROM ipo_orders WHERE company_id=%s AND user_id<>%s ORDER BY created_at LIMIT 20",(cid,uid)).fetchall()
+    if not c: await call.answer('Нет компании'); return
+    rows=[[InlineKeyboardButton(text=f"Купить {o['quantity']:,} · ${c['price_cents']/100:.2f}/шт",callback_data=f"ipo_take:{cid}:{o['user_id']}:{o['quantity']}:{c['price_cents']}")] for o in orders]
+    rows.append([InlineKeyboardButton(text='Назад',callback_data=f'ipo_view:{cid}')]); await call.message.edit_text('Заявки: покупка всего пакета.',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)); await call.answer()
+
+@router.callback_query(F.data.startswith('ipo_take:'))
+async def ipo_take(call: CallbackQuery):
+    _,cid,seller,q,price=call.data.split(':'); cid,seller,q,price=map(int,(cid,seller,q,price)); uid=call.from_user.id; now=int(time.time())
+    if uid==seller or q<=0: await call.answer('Недопустимая сделка'); return
+    with connect() as con:
+        con.execute("SELECT pg_advisory_xact_lock(%s)",(cid,)); c=ipo_public_row(con,cid)
+        o=con.execute("SELECT * FROM ipo_orders WHERE company_id=%s AND user_id=%s",(cid,seller)).fetchone()
+        if not c or not o or o['quantity']!=q or c['price_cents']!=price: await call.answer('Заявка изменилась',show_alert=True); return
+        ipo_record(con,cid,now); ipo_collect_public(con,cid,now); ipo_stage3_pay(con,ipo_public_row(con,cid),now)
+        players=con.execute("SELECT user_id,cash FROM players WHERE user_id IN (%s,%s) ORDER BY user_id FOR UPDATE",(uid,seller)).fetchall(); balances={p['user_id']:p['cash'] for p in players}
+        amount=(price*q+99)//100; fee=(amount+99)//100
+        if balances.get(uid,0)<amount+fee: await call.answer('Недостаточно наличных'); return
+        lots=con.execute("SELECT * FROM ipo_lots WHERE company_id=%s AND user_id=%s AND quantity>0 ORDER BY acquired_at,id FOR UPDATE",(cid,seller)).fetchall()
+        if sum(l['quantity'] for l in lots)<q: await call.answer('Недостаточно акций'); return
+        left=q; basis=0
+        for l in lots:
+            n=min(left,l['quantity']); cost=l['cost']*n//l['quantity']; basis+=cost; left-=n
+            con.execute("UPDATE ipo_lots SET quantity=quantity-%s,cost=cost-%s WHERE id=%s",(n,cost,l['id']))
+            if not left: break
+        tax=max(0,amount-fee-basis)*5//100
+        con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s",(amount+fee,uid)); con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s",(amount-fee-tax,seller))
+        con.execute("UPDATE ipo_holdings SET quantity=quantity-%s WHERE company_id=%s AND user_id=%s",(q,cid,seller))
+        con.execute("INSERT INTO ipo_holdings VALUES(%s,%s,%s) ON CONFLICT(company_id,user_id) DO UPDATE SET quantity=ipo_holdings.quantity+EXCLUDED.quantity",(cid,uid,q))
+        con.execute("INSERT INTO ipo_lots(company_id,user_id,quantity,cost,acquired_at) VALUES(%s,%s,%s,%s,%s)",(cid,uid,q,amount+fee,now))
+        con.execute("DELETE FROM ipo_orders WHERE company_id=%s AND user_id=%s",(cid,seller)); con.execute("INSERT INTO ipo_secondary(company_id,seller,buyer,quantity,amount,tax,created_at) VALUES(%s,%s,%s,%s,%s,%s,%s)",(cid,seller,uid,q,amount,tax,now))
+    await call.answer('Сделка завершена'); await call.message.edit_text(f'Куплено {q:,} акций. Комиссия ${fee:,}.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Назад',callback_data=f'ipo_view:{cid}')]]))
+
+@router.callback_query(F.data.startswith('ipo_div:'))
+async def ipo_div(call: CallbackQuery):
+    cid=int(call.data.split(':')[1]); uid=call.from_user.id
+    with connect() as con:
+        rows=con.execute("SELECT * FROM ipo_dividends WHERE company_id=%s AND user_id=%s ORDER BY day_end DESC LIMIT 20",(cid,uid)).fetchall()
+    lines=[f"{time.strftime('%d.%m.%Y',time.gmtime(r['day_end']+10800))}: ${r['gross']-r['tax']:,} (налог ${r['tax']:,})" for r in rows]
+    await call.message.edit_text('Дивиденды\n'+('\n'.join(lines) or 'Выплат пока нет'),reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Назад',callback_data=f'ipo_view:{cid}')]])); await call.answer()
 
 
 def exchange_tick_once():
@@ -2991,6 +3106,8 @@ def exchange_tick_once():
         for row in con.execute("SELECT user_id FROM player_companies ORDER BY user_id").fetchall():
             ipo_record(con, row["user_id"], int(time.time()))
             ipo_collect_public(con, row["user_id"], int(time.time()))
+            c=ipo_public_row(con,row["user_id"])
+            if c: ipo_stage3_pay(con,c,int(time.time()))
 
 
 async def exchange_background_loop():
