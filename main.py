@@ -161,6 +161,123 @@ PRESTIGE_TITLES = [
 COMPANY_CREATION_COST = 50000
 SPECIALIZATION_CHANGE_COSTS = [50000, 250000, 1250000, 5000000]
 
+
+# Player property: real estate, vehicles, water/air transport and luxury collectibles.
+PROPERTY_CATEGORIES = {
+    "homes": {"title": "🏠 Недвижимость", "items": [
+        {"id":"small_flat","name":"Маленькая квартира","price":25000,"prestige":50,"rent":100,"upkeep":30,"bonus":"Личное жильё"},
+        {"id":"standard_flat","name":"Стандартная квартира","price":75000,"prestige":120,"rent":250,"upkeep":70,"bonus":"Доступ к бытовым заданиям"},
+        {"id":"large_flat","name":"Большая квартира","price":150000,"prestige":220,"rent":500,"upkeep":140,"bonus":"Комфортное жильё"},
+        {"id":"country_house","name":"Загородный дом","price":350000,"prestige":400,"rent":1000,"upkeep":300,"bonus":"Загородные задания"},
+        {"id":"penthouse","name":"Пентхаус","price":750000,"prestige":800,"rent":2500,"upkeep":750,"bonus":"VIP-статус"},
+        {"id":"mansion","name":"Особняк","price":2000000,"prestige":1500,"rent":6000,"upkeep":1800,"bonus":"Доступ к элитным мероприятиям"},
+        {"id":"palace","name":"Дворец","price":10000000,"prestige":7500,"rent":25000,"upkeep":7500,"bonus":"Статус владельца дворца"},
+    ]},
+    "cars": {"title": "🚘 Автомобили", "items": [
+        {"id":"city_car","name":"Городской автомобиль","price":18000,"prestige":35,"rent":0,"upkeep":20,"bonus":"Личный транспорт"},
+        {"id":"business_car","name":"Автомобиль бизнес-класса","price":85000,"prestige":150,"rent":0,"upkeep":90,"bonus":"Комфортные поездки"},
+        {"id":"sports_car","name":"Спорткар","price":350000,"prestige":500,"rent":0,"upkeep":350,"bonus":"Автомобильные мероприятия"},
+        {"id":"supercar","name":"Суперкар","price":1500000,"prestige":1200,"rent":0,"upkeep":1200,"bonus":"VIP-автомобильные события"},
+        {"id":"hypercar","name":"Гиперкар","price":5000000,"prestige":3000,"rent":0,"upkeep":4000,"bonus":"Эксклюзивная автоколлекция"},
+    ]},
+    "transport": {"title": "🛥 Яхты и авиация", "items": [
+        {"id":"motorboat","name":"Катер","price":500000,"prestige":600,"rent":0,"upkeep":600,"bonus":"Водные мероприятия"},
+        {"id":"yacht","name":"Частная яхта","price":5000000,"prestige":3000,"rent":0,"upkeep":6000,"bonus":"Морские VIP-мероприятия"},
+        {"id":"helicopter","name":"Вертолёт","price":12000000,"prestige":5000,"rent":0,"upkeep":12000,"bonus":"Воздушные мероприятия"},
+        {"id":"private_jet","name":"Частный самолёт","price":50000000,"prestige":10000,"rent":0,"upkeep":50000,"bonus":"Международные события"},
+    ]},
+    "luxury": {"title": "💎 Предметы роскоши", "items": [
+        {"id":"lux_watch","name":"Премиальные часы","price":120000,"prestige":250,"rent":0,"upkeep":0,"bonus":"Коллекционный предмет"},
+        {"id":"diamond_set","name":"Бриллиантовый набор","price":750000,"prestige":900,"rent":0,"upkeep":0,"bonus":"Ювелирная коллекция"},
+        {"id":"art_collection","name":"Коллекция искусства","price":2500000,"prestige":1800,"rent":0,"upkeep":0,"bonus":"Доступ к арт-аукционам"},
+        {"id":"royal_crown","name":"Королевская корона","price":0,"prestige":5000,"rent":0,"upkeep":0,"bonus":"Уникальный коллекционный титул","exclusive":True},
+        {"id":"golden_car","name":"Золотой гиперкар","price":0,"prestige":6500,"rent":0,"upkeep":0,"bonus":"Эксклюзивный автомобильный статус","exclusive":True},
+        {"id":"island_villa","name":"Частная островная вилла","price":0,"prestige":8000,"rent":12000,"upkeep":3500,"bonus":"Частный остров и VIP-мероприятия","exclusive":True},
+    ]},
+}
+PROPERTY_ITEMS = {item["id"]: item for category in PROPERTY_CATEGORIES.values() for item in category["items"]}
+AUCTION_ITEM_IDS = ["royal_crown", "golden_car", "island_villa"]
+AUCTION_DURATION = 24 * 60 * 60
+
+
+def property_keyboard():
+    rows = [[InlineKeyboardButton(text=data["title"], callback_data=f"estate_cat:{key}")]
+            for key, data in PROPERTY_CATEGORIES.items()]
+    rows.extend([
+        [InlineKeyboardButton(text="🏆 Моя коллекция", callback_data="estate_collection")],
+        [InlineKeyboardButton(text="💵 Собрать аренду и оплатить содержание", callback_data="estate_collect")],
+        [InlineKeyboardButton(text="🔨 Аукцион редких предметов", callback_data="estate_auction")],
+        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")],
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def get_owned_properties(user_id):
+    with connect() as con:
+        return con.execute("SELECT * FROM player_properties WHERE user_id=%s ORDER BY purchased_at", (user_id,)).fetchall()
+
+
+def property_collection_text(user_id):
+    rows = get_owned_properties(user_id)
+    total_value = sum(r.get("purchase_price", 0) for r in rows)
+    prestige = sum(PROPERTY_ITEMS.get(r["item_id"], {}).get("prestige", 0) for r in rows)
+    hourly_rent = sum(PROPERTY_ITEMS.get(r["item_id"], {}).get("rent", 0) for r in rows)
+    hourly_upkeep = sum(PROPERTY_ITEMS.get(r["item_id"], {}).get("upkeep", 0) for r in rows)
+    lines = ["🏆 <b>МОЯ КОЛЛЕКЦИЯ</b>", f"Объектов: <b>{len(rows)}</b>", f"Оценочная стоимость: <b>${total_value:,}</b>",
+             f"Престиж от имущества: <b>{prestige:,}</b>", f"Аренда: <b>${hourly_rent:,}/час</b>",
+             f"Содержание: <b>${hourly_upkeep:,}/час</b>", "━━━━━━━━━━━━━━"]
+    if not rows:
+        lines.append("Коллекция пока пуста. Загляни в магазин имущества.")
+    else:
+        for row in rows:
+            item = PROPERTY_ITEMS.get(row["item_id"], {})
+            lines.append(f"• {item.get('name', row['item_id'])} — ⭐ {item.get('prestige',0):,} престижа")
+            if row.get("maintenance_debt", 0):
+                lines.append(f"  ⚠️ Долг за содержание: ${row['maintenance_debt']:,}; бонусы временно неактивны")
+            else:
+                lines.append(f"  🎁 {item.get('bonus','Особый статус')}")
+    return "\n".join(lines)
+
+
+def refresh_property_auctions():
+    now = int(time.time())
+    with connect() as con:
+        expired = con.execute("SELECT * FROM property_auctions WHERE status='active' AND ends_at<=%s FOR UPDATE", (now,)).fetchall()
+        for auction in expired:
+            if auction["highest_bidder"]:
+                item = PROPERTY_ITEMS[auction["item_id"]]
+                con.execute("INSERT INTO player_properties(user_id,item_id,purchased_at,purchase_price,last_collect) VALUES(%s,%s,%s,%s,%s) ON CONFLICT(user_id,item_id) DO NOTHING",
+                            (auction["highest_bidder"], auction["item_id"], now, auction["highest_bid"], now))
+                con.execute("UPDATE property_auctions SET status='sold' WHERE id=%s", (auction["id"],))
+            else:
+                con.execute("UPDATE property_auctions SET status='expired' WHERE id=%s", (auction["id"],))
+        active = con.execute("SELECT COUNT(*) AS n FROM property_auctions WHERE status='active' AND ends_at>%s", (now,)).fetchone()["n"]
+        if active == 0:
+            for item_id in AUCTION_ITEM_IDS:
+                item = PROPERTY_ITEMS[item_id]
+                start_bid = max(100000, item["prestige"] * 500)
+                con.execute("INSERT INTO property_auctions(item_id,start_bid,highest_bid,created_at,ends_at,status) VALUES(%s,%s,%s,%s,%s,'active')",
+                            (item_id, start_bid, 0, now, now + AUCTION_DURATION))
+
+
+def auction_text_and_keyboard():
+    refresh_property_auctions()
+    now = int(time.time())
+    with connect() as con:
+        rows = con.execute("SELECT * FROM property_auctions WHERE status='active' AND ends_at>%s ORDER BY ends_at", (now,)).fetchall()
+    lines = ["🔨 <b>АУКЦИОН РЕДКИХ ПРЕДМЕТОВ</b>", "Ставка списывается сразу. Если тебя перебьют, деньги вернутся на баланс.", ""]
+    buttons = []
+    for row in rows:
+        item = PROPERTY_ITEMS[row["item_id"]]
+        current = row["highest_bid"] or row["start_bid"]
+        remaining = max(0, row["ends_at"] - now)
+        lines.append(f"💎 <b>{item['name']}</b>\nТекущая ставка: <b>${current:,}</b>\nДо конца: {remaining//3600} ч. {(remaining%3600)//60} мин.")
+        buttons.append([InlineKeyboardButton(text=f"Сделать ставку: {item['name']}", callback_data=f"estate_bid:{row['id']}")])
+    if not rows:
+        lines.append("Сейчас активных лотов нет. Загляни позже.")
+    buttons.append([InlineKeyboardButton(text="⬅️ К имуществу", callback_data="estate")])
+    return "\n\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
 def company_level(prestige):
     level = 0
     for i, item in enumerate(COMPANY_LEVELS):
@@ -259,6 +376,9 @@ class CompanySetup(StatesGroup):
 class AdminSetup(StatesGroup):
     waiting_for_cash_amount = State()
 
+class AuctionSetup(StatesGroup):
+    waiting_for_bid = State()
+
 
 dp = Dispatcher(storage=MemoryStorage())
 router = Router()
@@ -348,6 +468,30 @@ def init_db():
             last_collect BIGINT NOT NULL,
             created_at BIGINT NOT NULL
         )""")
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS player_properties (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+            item_id TEXT NOT NULL,
+            purchased_at BIGINT NOT NULL,
+            purchase_price BIGINT NOT NULL DEFAULT 0,
+            last_collect BIGINT NOT NULL,
+            maintenance_debt BIGINT NOT NULL DEFAULT 0,
+            UNIQUE(user_id, item_id)
+        )""")
+        con.execute("ALTER TABLE player_properties ADD COLUMN IF NOT EXISTS purchase_price BIGINT NOT NULL DEFAULT 0")
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS property_auctions (
+            id BIGSERIAL PRIMARY KEY,
+            item_id TEXT NOT NULL,
+            start_bid BIGINT NOT NULL,
+            highest_bid BIGINT NOT NULL DEFAULT 0,
+            highest_bidder BIGINT REFERENCES players(user_id) ON DELETE SET NULL,
+            created_at BIGINT NOT NULL,
+            ends_at BIGINT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active'
+        )""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_property_auctions_active ON property_auctions(status, ends_at)")
         # Migrate existing kiosk owners into a retail company without deleting their legacy record.
         con.execute("""
             INSERT INTO player_companies(user_id,name,industry,created_at,prestige,total_invested)
@@ -522,6 +666,7 @@ def keyboard():
         [InlineKeyboardButton(text="🎁 Ежедневная награда", callback_data="daily")],
         [InlineKeyboardButton(text="🏦 Банк", callback_data="bank"),
          InlineKeyboardButton(text="🏢 Бизнес", callback_data="business")],
+        [InlineKeyboardButton(text="🏡 Имущество и престиж", callback_data="estate")],
         [InlineKeyboardButton(text="🏆 Достижения", callback_data="achievements")],
         [InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")]
     ])
@@ -549,6 +694,9 @@ def career_job_title(job_id):
 def profile_text(p):
     display_name = html.escape(p.get("game_name") or p["first_name"] or "Игрок")
     current_job = career_job_title(p.get("current_job")) or "Пока не выбрана"
+    owned_assets = get_owned_properties(p["user_id"])
+    asset_value = sum(row.get("purchase_price", 0) for row in owned_assets)
+    asset_prestige = sum(PROPERTY_ITEMS.get(row["item_id"], {}).get("prestige", 0) for row in owned_assets)
     next_job = career_next_job(p["xp"])
     if next_job:
         remaining = max(0, next_job["required_xp"] - p["xp"])
@@ -564,7 +712,9 @@ def profile_text(p):
         f"💵 Наличные: <b>${p['cash']:,}</b>\n"
         f"🏦 В банке: <b>${p['bank']:,}</b>\n"
         f"⭐ Уровень: <b>{p['level']}</b> (опыт: {p['xp']:,} XP)\n"
-        f"💰 Общий капитал: <b>${p['cash'] + p['bank']:,}</b>\n\n"
+        f"💰 Общий капитал: <b>${p['cash'] + p['bank']:,}</b>\n"
+        f"🏡 Стоимость имущества: <b>${asset_value:,}</b>\n"
+        f"⭐ Престиж имущества: <b>{asset_prestige:,}</b>\n\n"
         f"💼 <b>Карьера</b>\n"
         f"Текущая должность: <b>{current_job}</b>\n"
         f"🧾 Отработано смен: <b>{p.get('work_shifts', 0):,}</b>\n"
@@ -1205,6 +1355,229 @@ async def biz_confirm_change(call: CallbackQuery):
     await call.answer("Реорганизация завершена.")
 
 
+
+@router.callback_query(F.data == "estate")
+async def estate_home(call: CallbackQuery):
+    rows = get_owned_properties(call.from_user.id)
+    gross_rent = sum(PROPERTY_ITEMS.get(r["item_id"], {}).get("rent", 0) for r in rows)
+    upkeep = sum(PROPERTY_ITEMS.get(r["item_id"], {}).get("upkeep", 0) for r in rows)
+    await call.message.edit_text(
+        "🏡 <b>ИМУЩЕСТВО ECONOMY LIFE</b>\n\n"
+        "Покупай недвижимость, транспорт и предметы роскоши. Владение приносит престиж и открывает тематические возможности.\n\n"
+        f"Объектов: <b>{len(rows)}</b>\nАренда: <b>${gross_rent:,}/час</b>\nСодержание: <b>${upkeep:,}/час</b>",
+        reply_markup=property_keyboard())
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("estate_cat:"))
+async def estate_category(call: CallbackQuery):
+    category_id = call.data.split(":", 1)[1]
+    category = PROPERTY_CATEGORIES.get(category_id)
+    if not category:
+        await call.answer("Категория не найдена.", show_alert=True)
+        return
+    with connect() as con:
+        owned_rows = con.execute("SELECT item_id FROM player_properties WHERE user_id=%s", (call.from_user.id,)).fetchall()
+    owned = {r["item_id"] for r in owned_rows}
+    lines = [f"<b>{category['title']}</b>", ""]
+    buttons = []
+    for item in category["items"]:
+        if item.get("exclusive"):
+            lines.append(f"🔒 <b>{item['name']}</b> — только через аукцион")
+            continue
+        status = "✅ Уже в коллекции" if item["id"] in owned else f"💵 ${item['price']:,}"
+        lines.append(f"<b>{item['name']}</b>\n{status} · ⭐ {item['prestige']:,} престижа")
+        if item["rent"]:
+            lines.append(f"Аренда ${item['rent']:,}/ч · содержание ${item['upkeep']:,}/ч")
+        elif item["upkeep"]:
+            lines.append(f"Содержание ${item['upkeep']:,}/ч")
+        lines.append(f"🎁 {item['bonus']}")
+        if item["id"] not in owned:
+            buttons.append([InlineKeyboardButton(text=f"Купить за ${item['price']:,}: {item['name']}", callback_data=f"estate_buy:{item['id']}")])
+        lines.append("")
+    buttons.append([InlineKeyboardButton(text="⬅️ К имуществу", callback_data="estate")])
+    await call.message.edit_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("estate_buy:"))
+async def estate_buy(call: CallbackQuery):
+    item_id = call.data.split(":", 1)[1]
+    item = PROPERTY_ITEMS.get(item_id)
+    if not item or item.get("exclusive"):
+        await call.answer("Этот предмет доступен только на аукционе.", show_alert=True)
+        return
+    now = int(time.time())
+    with connect() as con:
+        player = con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE", (call.from_user.id,)).fetchone()
+        if con.execute("SELECT 1 FROM player_properties WHERE user_id=%s AND item_id=%s", (call.from_user.id, item_id)).fetchone():
+            await call.answer("Этот предмет уже есть в твоей коллекции.", show_alert=True)
+            return
+        if not player or player["cash"] < item["price"]:
+            await call.answer(f"Не хватает ${item['price'] - (player['cash'] if player else 0):,}.", show_alert=True)
+            return
+        con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s", (item["price"], call.from_user.id))
+        con.execute("INSERT INTO player_properties(user_id,item_id,purchased_at,purchase_price,last_collect) VALUES(%s,%s,%s,%s,%s)", (call.from_user.id, item_id, now, item["price"], now))
+    p = get_player(call.from_user)
+    await call.message.edit_text(
+        f"✅ <b>Покупка совершена!</b>\n{item['name']}\nСтоимость: ${item['price']:,}\nПрестиж: +{item['prestige']:,}\nВозможность: {item['bonus']}\nНаличные: ${p['cash']:,}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🏡 К имуществу", callback_data="estate")]]))
+    await call.answer("Предмет добавлен в коллекцию.")
+
+
+@router.callback_query(F.data == "estate_collection")
+async def estate_collection(call: CallbackQuery):
+    rows = get_owned_properties(call.from_user.id)
+    buttons = []
+    for row in rows:
+        item = PROPERTY_ITEMS.get(row["item_id"], {})
+        if item:
+            buttons.append([InlineKeyboardButton(text=f"Продать: {item['name']} (70%)", callback_data=f"estate_sell:{item['id']}")])
+    buttons.append([InlineKeyboardButton(text="⬅️ К имуществу", callback_data="estate")])
+    await call.message.edit_text(property_collection_text(call.from_user.id), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("estate_sell:"))
+async def estate_sell(call: CallbackQuery):
+    item_id = call.data.split(":", 1)[1]
+    item = PROPERTY_ITEMS.get(item_id)
+    if not item:
+        await call.answer("Предмет не найден.", show_alert=True)
+        return
+    with connect() as con:
+        owned = con.execute("SELECT id,purchase_price FROM player_properties WHERE user_id=%s AND item_id=%s FOR UPDATE", (call.from_user.id, item_id)).fetchone()
+        if not owned:
+            await call.answer("Предмет уже отсутствует в коллекции.", show_alert=True)
+            return
+        refund = owned["purchase_price"] * 70 // 100
+        con.execute("DELETE FROM player_properties WHERE id=%s", (owned["id"],))
+        con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s", (refund, call.from_user.id))
+    await call.message.edit_text(f"Продан предмет: <b>{item['name']}</b>\nВозвращено: <b>${refund:,}</b>\nНачисляемый им престиж больше не учитывается.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🏆 Моя коллекция", callback_data="estate_collection")]]))
+    await call.answer("Продажа завершена.")
+
+
+@router.callback_query(F.data == "estate_collect")
+async def estate_collect(call: CallbackQuery):
+    now = int(time.time())
+    gross_total = upkeep_total = hours_total = 0
+    with connect() as con:
+        rows = con.execute("SELECT * FROM player_properties WHERE user_id=%s ORDER BY id FOR UPDATE", (call.from_user.id,)).fetchall()
+        if not rows:
+            await call.answer("У тебя пока нет имущества.", show_alert=True)
+            return
+        for row in rows:
+            item = PROPERTY_ITEMS.get(row["item_id"], {})
+            hours = min(max(0, now - row["last_collect"]), 24 * 3600) // 3600
+            if hours <= 0:
+                continue
+            gross = item.get("rent", 0) * hours
+            upkeep = item.get("upkeep", 0) * hours
+            gross_total += gross
+            upkeep_total += upkeep
+            hours_total = max(hours_total, hours)
+            debt = row["maintenance_debt"] + upkeep
+            net = gross - debt
+            if net >= 0:
+                con.execute("UPDATE player_properties SET last_collect=%s,maintenance_debt=0 WHERE id=%s", (now, row["id"]))
+                if net:
+                    con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s", (net, call.from_user.id))
+            else:
+                player = con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE", (call.from_user.id,)).fetchone()
+                paid = min(player["cash"], -net)
+                con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s", (paid, call.from_user.id))
+                con.execute("UPDATE player_properties SET last_collect=%s,maintenance_debt=%s WHERE id=%s", (now, -net-paid, row["id"]))
+    p = get_player(call.from_user)
+    await call.message.edit_text(
+        "💵 <b>Отчёт по имуществу</b>\n"
+        f"Арендная выручка: ${gross_total:,}\nСодержание: ${upkeep_total:,}\n"
+        f"Период: до {hours_total} ч.\nТекущие наличные: <b>${p['cash']:,}</b>\n\n"
+        "Если расходы превышают доход, остаток становится долгом по содержанию. Пока долг не погашен, бонусы объекта приостановлены.",
+        reply_markup=property_keyboard())
+    await call.answer("Расчёт имущества выполнен.")
+
+
+@router.callback_query(F.data == "estate_auction")
+async def estate_auction(call: CallbackQuery):
+    text, kb = auction_text_and_keyboard()
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("estate_bid:"))
+async def estate_bid_start(call: CallbackQuery, state):
+    try:
+        auction_id = int(call.data.split(":", 1)[1])
+    except ValueError:
+        await call.answer("Некорректный лот.", show_alert=True)
+        return
+    refresh_property_auctions()
+    with connect() as con:
+        auction = con.execute("SELECT * FROM property_auctions WHERE id=%s AND status='active'", (auction_id,)).fetchone()
+    if not auction or auction["ends_at"] <= int(time.time()):
+        await call.answer("Аукцион уже завершён.", show_alert=True)
+        return
+    if con_has_property(call.from_user.id, auction["item_id"]):
+        await call.answer("У тебя уже есть этот предмет.", show_alert=True)
+        return
+    minimum = max(auction["start_bid"], auction["highest_bid"] + max(1000, auction["start_bid"] // 20))
+    await state.update_data(auction_id=auction_id, minimum_bid=minimum)
+    await state.set_state(AuctionSetup.waiting_for_bid)
+    await call.message.answer(f"Введи ставку целым числом. Минимальная ставка: <b>${minimum:,}</b>.\nСумма спишется сразу; при перебивании ставки деньги вернутся. Для отмены — /cancel.")
+    await call.answer()
+
+
+def con_has_property(user_id, item_id):
+    with connect() as con:
+        return con.execute("SELECT 1 FROM player_properties WHERE user_id=%s AND item_id=%s", (user_id, item_id)).fetchone() is not None
+
+
+@router.message(AuctionSetup.waiting_for_bid)
+async def estate_bid_submit(message: Message, state):
+    if not (message.text or "").strip().isdigit():
+        await message.answer("Отправь ставку целым числом или /cancel для отмены.")
+        return
+    amount = int(message.text.strip())
+    data = await state.get_data()
+    auction_id = data.get("auction_id")
+    now = int(time.time())
+    with connect() as con:
+        auction = con.execute("SELECT * FROM property_auctions WHERE id=%s FOR UPDATE", (auction_id,)).fetchone()
+        if not auction or auction["status"] != "active" or auction["ends_at"] <= now:
+            await state.clear()
+            await message.answer("Аукцион уже завершён.")
+            return
+        minimum = max(auction["start_bid"], auction["highest_bid"] + max(1000, auction["start_bid"] // 20))
+        if amount < minimum:
+            await message.answer(f"Ставка должна быть не меньше ${minimum:,}.")
+            return
+        if auction["highest_bidder"] == message.from_user.id:
+            await message.answer("Ты уже лидер торгов. Дождись завершения или повышения чужой ставки.")
+            return
+        player = con.execute("SELECT cash FROM players WHERE user_id=%s FOR UPDATE", (message.from_user.id,)).fetchone()
+        if not player or player["cash"] < amount:
+            await message.answer(f"Недостаточно наличных. Нужно ${amount:,}.")
+            return
+        if con.execute("SELECT 1 FROM player_properties WHERE user_id=%s AND item_id=%s", (message.from_user.id, auction["item_id"])).fetchone():
+            await state.clear()
+            await message.answer("Этот предмет уже есть в твоей коллекции.")
+            return
+        con.execute("UPDATE players SET cash=cash-%s WHERE user_id=%s", (amount, message.from_user.id))
+        if auction["highest_bidder"]:
+            con.execute("UPDATE players SET cash=cash+%s WHERE user_id=%s", (auction["highest_bid"], auction["highest_bidder"]))
+        con.execute("UPDATE property_auctions SET highest_bid=%s,highest_bidder=%s WHERE id=%s", (amount, message.from_user.id, auction_id))
+        item_name = PROPERTY_ITEMS[auction["item_id"]]["name"]
+    await state.clear()
+    await message.answer(f"🔨 Твоя ставка принята: <b>${amount:,}</b> за предмет «{item_name}». Если тебя перебьют, сумма вернётся на баланс. Результат — после окончания торгов.", reply_markup=property_keyboard())
+
+
+@router.message(Command("cancel"), AuctionSetup.waiting_for_bid)
+async def cancel_auction_bid(message: Message, state):
+    await state.clear()
+    await message.answer("Ввод ставки отменён. Если ставка уже была сделана, она остаётся активной до перебивания или завершения аукциона.", reply_markup=property_keyboard())
+
+
 @router.callback_query(F.data == "help")
 async def help_cb(call: CallbackQuery):
     await call.message.edit_text(
@@ -1217,6 +1590,8 @@ async def help_cb(call: CallbackQuery):
         "• Открывай филиалы, собирай чистую прибыль и повышай престиж компании.\n"
         "• Уровни компании: частное предприятие, компания, холдинг и корпорация.\n"
         "• Сменить специализацию можно за $50 000–$5 000 000 с потерей 20% репутации.\n"
+        "• Покупай недвижимость, транспорт и предметы роскоши, собирай престиж и открывай тематические возможности.\n"
+        "• Недвижимость приносит аренду; имущество требует содержания. Редкие предметы можно выиграть на аукционе.\n"
         "• Это игровая валюта, она не имеет реальной денежной стоимости.",
         reply_markup=keyboard()
     )
